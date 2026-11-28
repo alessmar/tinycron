@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tinycron</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232f5bea' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#f5f6f8;--panel:#fff;--fg:#171a21;--mut:#667085;--line:#e4e7ec;--soft:#f2f4f7;--hover:#f8f9fb;
+  --acc:#2f5bea;--acc-fg:#fff;--acc-soft:#e8eefd;
+  --ok:#12805c;--ok-bg:#e3f6ee;--bad:#c0332b;--bad-bg:#fdeceb;--warn:#a15c07;--warn-bg:#fdf1dc;--off:#667085;--off-bg:#eef0f3;
+  --pre:#10131a;--pre-fg:#d8dde8;--shadow:0 1px 2px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e1015;--panel:#161922;--fg:#e8eaf0;--mut:#98a1b2;--line:#262b38;--soft:#1d212c;--hover:#1a1e29;
+  --acc:#6f8fff;--acc-fg:#0b1020;--acc-soft:#1c2540;
+  --ok:#4cd6a0;--ok-bg:#12291f;--bad:#ff8a80;--bad-bg:#2f1a19;--warn:#f4bf5f;--warn-bg:#2d2412;--off:#98a1b2;--off-bg:#232733;
+  --pre:#0a0c11;--pre-fg:#d8dde8;--shadow:none}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12px}
+
+/* top bar */
+.top{position:sticky;top:0;z-index:5;background:var(--panel);border-bottom:1px solid var(--line)}
+.top>div{max-width:1280px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600;font-size:16px;color:var(--fg)}
+.brand .i{width:24px;height:24px}
+.stats{display:flex;gap:8px;margin-left:8px;flex-wrap:wrap}
+.stat{display:flex;align-items:center;gap:8px;padding:4px 12px;border-radius:99px;background:var(--soft);color:var(--mut);font-size:12px}
+.stat b{color:var(--fg);font-weight:500}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--off)}
+.dot.running{background:var(--warn)}.dot.failing{background:var(--bad)}
+.grow{flex:1}
+.search{position:relative;display:block}
+.search .i{position:absolute;left:12px;top:10px;color:var(--mut)}
+.search input{width:220px;padding:8px 12px 8px 36px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel);font-weight:500}
+.btn:hover{background:var(--hover)}
+.btn.p{background:var(--acc);border-color:var(--acc);color:var(--acc-fg)}.btn.p:hover{filter:brightness(1.08)}
+.btn.d{color:var(--bad)}
+.btn.sm{padding:4px 8px}
+.ib{display:inline-grid;place-items:center;width:32px;height:32px;padding:0;border:0;border-radius:8px;background:none;color:var(--mut)}
+.ib:hover{background:var(--soft);color:var(--fg)}
+.ib.p:hover{color:var(--acc)}
+
+/* layout */
+main{max-width:1280px;margin:0 auto;padding:20px;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:20px;align-items:start}
+@media (max-width:900px){main{grid-template-columns:1fr;padding:12px}.top>div{padding:12px}.search input{width:100%}.search{flex:1 1 160px}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.detail{position:sticky;top:64px}
+@media (max-width:900px){.detail{position:static}}
+.ph{display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.ph h2{margin:0;font-size:14px;font-weight:500}
+
+/* task list */
+.task{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:12px 16px;border-bottom:1px solid var(--line);cursor:pointer;border-left:3px solid transparent}
+.task:last-child{border-bottom:0}
+.task:hover{background:var(--hover)}
+.task.sel{background:var(--acc-soft);border-left-color:var(--acc)}
+.task.off .nm{color:var(--mut)}
+.nm{font-weight:500;display:flex;align-items:center;gap:8px;min-width:0}
+.nm span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmd{color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;grid-column:1}
+.meta{grid-column:1;display:flex;gap:12px;flex-wrap:wrap;align-items:center;color:var(--mut);font-size:12px}
+.chip{padding:2px 8px;border-radius:6px;background:var(--soft);color:var(--fg)}
+.acts{grid-row:1/4;grid-column:2;display:flex;align-items:center;gap:4px}
+
+/* badges + switch */
+.badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:99px;font-size:12px;font-weight:500;white-space:nowrap}
+.badge:before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.b-ok{background:var(--ok-bg);color:var(--ok)}
+.b-failed,.b-timeout,.b-aborted{background:var(--bad-bg);color:var(--bad)}
+.b-running,.b-queued{background:var(--warn-bg);color:var(--warn)}.b-running:before{animation:pulse 1.2s ease-in-out infinite}
+.b-none{background:var(--off-bg);color:var(--off)}
+@keyframes pulse{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.b-running:before{animation:none}}
+.sw{width:36px;height:20px;border:0;border-radius:99px;background:var(--line);position:relative;padding:0;transition:background-color .15s}
+.sw span{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--mut);transition:transform .15s,background-color .15s}
+.sw[aria-checked=true]{background:var(--fg)}.sw[aria-checked=true] span{background:var(--panel);transform:translateX(16px)}
+
+/* detail */
+.dh{padding:16px;display:grid;gap:12px;border-bottom:1px solid var(--line)}
+.dh h2{margin:0;font-size:16px;font-weight:600}
+.dh .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.kv{display:flex;gap:8px;color:var(--mut);font-size:12px;align-items:center}
+.cmdbox{padding:8px 12px;border-radius:8px;background:var(--soft);white-space:pre-wrap;word-break:break-all}
+.runs{max-height:230px;overflow:auto}
+.run{display:grid;grid-template-columns:96px 1fr auto auto;gap:12px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line);cursor:pointer;font-size:13px}
+.run:hover{background:var(--hover)}.run.sel{background:var(--acc-soft)}
+.rs{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--mut)}
+.rs .dot{background:currentColor}.rs.ok .dot{background:var(--ok)}
+.rs.failed,.rs.timeout,.rs.aborted{color:var(--bad)}.rs.running,.rs.queued{color:var(--warn)}
+.run .mut{color:var(--mut);font-size:12px;font-variant-numeric:tabular-nums}
+.cmdrun{display:grid;gap:8px;padding:12px 16px;border-top:1px solid var(--line)}
+.cmdhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.cmdtext{display:block;padding:8px 12px;border-radius:8px;background:var(--soft);color:var(--fg);white-space:pre-wrap;overflow-wrap:anywhere}
+.outh{display:flex;align-items:center;gap:12px;padding:12px 16px;color:var(--mut);font-size:12px;border-top:1px solid var(--line);flex-wrap:wrap}
+pre{margin:0;padding:12px 16px;background:var(--pre);color:var(--pre-fg);font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:360px;overflow:auto}
+.empty{padding:36px 20px;text-align:center;color:var(--mut);display:grid;gap:12px;justify-items:center}
+
+/* dialog */
+dialog{border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--fg);padding:0;width:min(560px,calc(100vw - 24px));box-shadow:0 20px 60px rgba(0,0,0,.35)}
+dialog::backdrop{background:rgba(10,12,18,.55)}
+form{display:grid;gap:16px;padding:20px}
+form h2{margin:0;font-size:16px;font-weight:600}
+label{display:grid;gap:4px;font-size:12px;font-weight:500;color:var(--mut)}
+input,select,textarea{padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);width:100%}
+textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize:vertical}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:520px){.two{grid-template-columns:1fr}}
+.hint{font-weight:400;font-size:12px;color:var(--mut);min-height:20px;margin-top:-4px}.hint.bad{color:var(--bad)}
+.foot{display:flex;justify-content:flex-end;gap:8px}
+.en{display:flex;align-items:center;gap:8px;font-weight:500;color:var(--fg);height:36px}
+
+.chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--mut);margin-top:-4px}
+.chips button{border:1px solid var(--line);border-radius:6px;background:var(--soft);padding:2px 8px;font:12px ui-monospace,Menlo,Consolas,monospace}
+.chips button:hover{border-color:var(--acc);color:var(--acc)}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;font-size:13px;max-width:90vw;z-index:20}
+#toast.err{background:var(--bad);color:#fff}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+</svg>
+
+<header class="top"><div>
+  <div class="brand"><svg class="i" aria-hidden="true"><use href="#i-clock"/></svg><span>tinycron</span></div>
+  <div class="stats" id="stats"></div>
+  <div class="grow"></div>
+  <label class="search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><input id="q" type="search" placeholder="Search tasks" aria-label="Search tasks"></label>
+  <button class="btn" id="new"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New task</button>
+</div></header>
+
+<main>
+  <section class="panel" aria-label="Tasks">
+    <div class="ph"><h2>Tasks</h2><span class="grow"></span><span class="kv" id="tz"></span></div>
+    <div id="tasks"></div>
+  </section>
+  <aside class="panel detail" id="detail" aria-label="Task details"></aside>
+</main>
+
+<dialog id="dlg">
+  <form id="f" method="dialog">
+    <h2 id="dt">New task</h2>
+    <label>Name<input name="name" required maxlength="200" autocomplete="off"></label>
+    <div class="two">
+      <label>Schedule (minute hour day month weekday)<input name="cron" class="mono" required placeholder="*/5 * * * *" autocomplete="off"></label>
+      <label>Preset<select id="preset" aria-label="Schedule preset">
+        <option value="">Choose a preset</option>
+        <option value="* * * * *">Every minute</option>
+        <option value="*/5 * * * *">Every 5 minutes</option>
+        <option value="0 * * * *">Every hour</option>
+        <option value="0 0 * * *">Every day at midnight</option>
+        <option value="0 9 * * 1-5">Weekdays at 09:00</option>
+        <option value="0 0 * * 1">Every Monday</option>
+        <option value="0 0 1 * *">First day of the month</option>
+      </select></label>
+    </div>
+    <div class="hint" id="hint"></div>
+    <label>Command (runs with /bin/sh -c, or @plugin or @plugin:function to run a plugin)<textarea name="command" rows="3" required spellcheck="false"></textarea></label>
+    <div class="chips" id="bi" hidden></div>
+    <div class="two">
+      <label>Timeout (seconds)<input name="timeout_s" type="number" min="1" max="86400" value="3600"></label>
+      <label>Status<span class="en"><button type="button" class="sw" id="en" role="switch" aria-checked="true" aria-label="Enabled"><span></span></button><span id="enl">Enabled</span></span></label>
+    </div>
+    <div class="foot"><button type="button" class="btn" id="cancel">Cancel</button><button class="btn p" type="submit">Save task</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+const $ = (id) => document.getElementById(id), NS = "http://www.w3.org/2000/svg";
+const h = (tag, a = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(a)) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e[k] = v;
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...kids.filter((x) => x != null && x !== false));
+  return e;
+};
+const ico = (n) => { const s = document.createElementNS(NS, "svg"), u = document.createElementNS(NS, "use");
+  s.setAttribute("class", "i"); s.setAttribute("aria-hidden", "true"); u.setAttribute("href", "#i-" + n); s.append(u); return s; };
+
+let plugins = [], tasks = [], sel = 0, selRun = 0, runs = [], runOut = null, off = 0, tzName = "", editing = 0, query = "";
+
+/* ---- api ---- */
+async function api(path, body) {
+  const opt = { cache: "no-store", headers: { "X-Requested-With": "tinycron" } };
+  if (body) { opt.method = "POST"; opt.body = new URLSearchParams(body); }
+  const r = await fetch("/api/" + path, opt), j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+let tt;
+function toast(msg, err) {
+  const t = $("toast"); t.textContent = msg; t.className = err ? "err" : ""; t.hidden = false;
+  clearTimeout(tt); tt = setTimeout(() => (t.hidden = true), err ? 5000 : 2200);
+}
+const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
+
+/* ---- cron: mirrors the server parser; times are computed in the server's zone ---- */
+function field(s, lo, hi) {
+  const set = new Set();
+  for (const part of s.split(",")) {
+    const m = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(part);
+    if (!m) return null;
+    const step = m[3] ? +m[3] : 1, a = m[1] === "*" ? lo : +m[1], b = m[1] === "*" ? hi : m[2] ? +m[2] : a;
+    if (a < lo || b > hi || a > b || step < 1) return null;
+    for (let v = a; v <= b; v += step) set.add(v);
+  }
+  return set;
+}
+function parseCron(e) {
+  const f = e.trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const r = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]].map(([lo, hi], i) => field(f[i], lo, hi));
+  if (r.includes(null)) return null;
+  if (r[4].has(7)) r[4].add(0);
+  return { min: r[0], hr: r[1], dom: r[2], mon: r[3], dow: r[4], domAny: f[2] === "*", dowAny: f[4] === "*" };
+}
+// d holds server-local wall time in its UTC fields. Jumps by month, day and hour keep the loop short.
+function nextRun(expr) {
+  const c = parseCron(expr);
+  if (!c) return null;
+  const d = new Date(Date.now() + off * 1000);
+  d.setUTCSeconds(0, 0); d.setUTCMinutes(d.getUTCMinutes() + 1);
+  for (let i = 0; i < 20000; i++) {
+    if (!c.mon.has(d.getUTCMonth() + 1)) { d.setUTCMonth(d.getUTCMonth() + 1, 1); d.setUTCHours(0, 0); continue; }
+    const dm = c.dom.has(d.getUTCDate()), dw = c.dow.has(d.getUTCDay());
+    if (!(!c.domAny && !c.dowAny ? dm || dw : dm && dw)) { d.setUTCDate(d.getUTCDate() + 1); d.setUTCHours(0, 0); continue; }
+    if (!c.hr.has(d.getUTCHours())) { d.setUTCHours(d.getUTCHours() + 1, 0); continue; }
+    if (!c.min.has(d.getUTCMinutes())) { d.setUTCMinutes(d.getUTCMinutes() + 1); continue; }
+    return d;
+  }
+  return null;
+}
+const wall = (d) => d.toLocaleString([], { timeZone: "UTC", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+const span = (ms) => { const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? s + "s" : s < 3600 ? Math.round(s / 60) + "m" : s < 86400 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d"; };
+function nextText(expr) {
+  const d = nextRun(expr);
+  return d ? { abs: wall(d), rel: "in " + span(d.getTime() - off * 1000 - Date.now()) } : null;
+}
+function stamp(t) { // time of day for today, date and time otherwise, so neighbouring rows stay distinguishable
+  const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return d.toDateString() === new Date().toDateString() ? "Today " + time : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
+}
+const ago = (t) => (t ? span(Date.now() - t * 1000) + " ago" : "never");
+const active = (s) => s === "running" || s === "queued"; // not finished yet
+const LABEL = { ok: "Success", failed: "Failed", timeout: "Timed out", aborted: "Aborted", running: "Running", queued: "Queued" };
+const runStatus = (s) => h("span", { class: "rs " + s }, h("i", { class: "dot" }), LABEL[s] || s);
+const badge = (s) => h("span", { class: "badge b-" + (s || "none") }, LABEL[s] || "Never run");
+const dur = (ms) => (ms == null ? "" : ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s");
+
+/* ---- task list ---- */
+const toggle = (on, fn, label) => h("button", { class: "sw", role: "switch", "aria-checked": String(!!on), "aria-label": label, onclick: (e) => { e.stopPropagation(); guard(fn)(); } }, h("span"));
+const save = (t, over) => api("tasks/" + t.id + "/update", { name: t.name, cron: t.cron, command: t.command, timeout_s: t.timeout_s, enabled: t.enabled ? 1 : 0, ...over });
+
+function renderTasks() {
+  const q = query.toLowerCase(), box = $("tasks");
+  const list = tasks.filter((t) => !q || (t.name + " " + t.command).toLowerCase().includes(q));
+  box.replaceChildren();
+  if (!tasks.length) {
+    box.append(h("div", { class: "empty" }, h("div", {}, "No tasks yet. Schedule your first command."), h("button", { class: "btn p", onclick: () => edit(null) }, ico("plus"), "New task")));
+  } else if (!list.length) {
+    box.append(h("div", { class: "empty" }, "No task matches your search."));
+  }
+  for (const t of list) {
+    const n = t.enabled ? nextText(t.cron) : null;
+    const row = h("div", { class: "task" + (t.id === sel ? " sel" : "") + (t.enabled ? "" : " off"), tabindex: 0, role: "button", "aria-pressed": String(t.id === sel),
+        onclick: () => select(t.id), onkeydown: (e) => { if (e.key === "Enter" && e.target === row) select(t.id); } },
+      h("div", { class: "nm" }, h("span", {}, t.name), badge(t.last_status)),
+      h("div", { class: "cmd mono" }, t.command),
+      h("div", { class: "meta" }, h("span", { class: "chip mono" }, t.cron),
+        t.enabled ? (n ? h("span", { title: n.abs }, "next " + n.rel) : h("span", {}, "never fires")) : h("span", {}, "paused"),
+        t.last_run ? h("span", {}, "last " + ago(t.last_run)) : null),
+      h("div", { class: "acts" },
+        h("button", { class: "ib p", title: "Run now", "aria-label": "Run " + t.name, onclick: (e) => { e.stopPropagation(); guard(() => runNow(t))(); } }, ico("play")),
+        toggle(t.enabled, async () => { await save(t, { enabled: t.enabled ? 0 : 1 }); load(); }, (t.enabled ? "Pause " : "Enable ") + t.name)));
+    box.append(row);
+  }
+  const running = tasks.filter((t) => active(t.last_status)).length;
+  const failing = tasks.filter((t) => ["failed", "timeout", "aborted"].includes(t.last_status)).length;
+  $("stats").replaceChildren(
+    h("span", { class: "stat" }, h("span", { class: "dot" }), h("b", {}, String(tasks.length)), "tasks"),
+    h("span", { class: "stat" }, h("span", { class: "dot running" }), h("b", {}, String(running)), "running"),
+    h("span", { class: "stat" }, h("span", { class: "dot failing" }), h("b", {}, String(failing)), "failing"));
+}
+
+/* ---- detail ---- */
+function renderDetail() {
+  const box = $("detail"), t = tasks.find((x) => x.id === sel);
+  box.replaceChildren();
+  if (!t) { box.append(h("div", { class: "empty" }, "Select a task to see its schedule and run history.")); return; }
+  const n = t.enabled ? nextText(t.cron) : null;
+  box.append(h("div", { class: "dh" },
+    h("div", { class: "row" }, h("h2", {}, t.name), badge(t.last_status), h("span", { style: "flex:1" }),
+      h("button", { class: "btn p", onclick: guard(() => runNow(t)) }, ico("play"), "Run now"),
+      h("button", { class: "btn", onclick: () => edit(t) }, ico("edit"), "Edit"),
+      h("button", { class: "btn d", "aria-label": "Delete task", title: "Delete task", onclick: guard(async () => { if (confirm('Delete "' + t.name + '" and all its logs?')) { await api("tasks/" + t.id + "/delete", {}); sel = 0; load(); } }) }, ico("trash"))),
+    h("div", { class: "row" }, h("span", { class: "chip mono" }, t.cron),
+      h("span", { class: "kv" }, t.enabled ? (n ? "Next run " + n.abs + " (" + n.rel + ")" : "Never fires") : "Paused"),
+      h("span", { class: "kv" }, "Timeout " + t.timeout_s + " s")),
+    h("div", { class: "cmdbox mono" }, t.command)));
+  const list = h("div", { class: "runs" });
+  if (!runs.length) list.append(h("div", { class: "empty" }, "No runs yet."));
+  for (const r of runs) {
+    list.append(h("div", { class: "run" + (r.id === selRun ? " sel" : ""), tabindex: 0, role: "button", onclick: guard(() => showRun(r.id)),
+        onkeydown: (e) => { if (e.key === "Enter") guard(() => showRun(r.id))(); } },
+      runStatus(r.status), h("span", { title: ago(r.started_at) }, stamp(r.started_at)),
+      h("span", { class: "mut" }, active(r.status) ? "" : "exit " + r.exit_code), h("span", { class: "mut" }, dur(r.duration_ms))));
+  }
+  box.append(h("div", { class: "ph" }, h("h2", {}, "Runs"), h("span", { class: "kv" }, "last " + runs.length)), list, h("div", { id: "out" }));
+  paintOut();
+}
+
+function paintOut() {
+  const o = $("out"), r = runOut, cur = tasks.find((x) => x.id === sel);
+  if (!o || !r) return;
+  const text = r.output || (active(r.status) ? "Output appears when the run ends." : "(no output)");
+  o.replaceChildren(
+    h("div", { class: "outh" }, badge(r.status), h("span", {}, new Date(r.started_at * 1000).toLocaleString()), h("span", {}, dur(r.duration_ms)),
+      h("span", { style: "flex:1" }),
+      h("button", { class: "btn sm", onclick: guard(async () => { await navigator.clipboard.writeText(r.output || ""); toast("Output copied"); }) }, ico("copy"), "Copy")),
+    h("div", { class: "cmdrun" },
+      h("div", { class: "cmdhead" }, h("span", { class: "kv" }, "Command"),
+        r.command != null && cur && cur.command !== r.command ? h("span", { class: "badge b-queued" }, "differs from the task's current command") : null),
+      r.command == null ? h("span", { class: "kv" }, "Not recorded: this run is from before commands were saved.") : h("code", { class: "mono cmdtext" }, r.command)),
+    h("pre", {}, text));
+}
+
+async function fetchRuns() {
+  if (!sel) { runs = []; runOut = null; return; }
+  runs = await api("tasks/" + sel + "/runs");
+  if (!runs.some((r) => r.id === selRun)) selRun = runs.length ? runs[0].id : 0;
+  const cur = runs.find((r) => r.id === selRun);
+  if (!cur) runOut = null;
+  else if (!runOut || runOut.id !== cur.id || runOut.status !== cur.status) runOut = await api("runs/" + cur.id);
+}
+
+async function select(id) {
+  sel = id; selRun = 0; runOut = null;
+  await fetchRuns(); renderTasks(); renderDetail();
+  if (matchMedia("(max-width:900px)").matches) $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+async function showRun(id) { selRun = id; runOut = await api("runs/" + id); renderDetail(); }
+async function runNow(t) {
+  const r = await api("tasks/" + t.id + "/run", {});
+  toast("Started " + t.name);
+  sel = t.id; selRun = r.run_id; runOut = null;
+  await load();
+}
+
+/* ---- load loop ---- */
+const load = guard(async () => {
+  tasks = await api("tasks");
+  if (sel && !tasks.some((t) => t.id === sel)) sel = 0;
+  await fetchRuns();
+  renderTasks(); renderDetail();
+});
+async function tick() {
+  await load();
+  setTimeout(tick, tasks.some((t) => active(t.last_status)) ? 1500 : 5000);
+}
+
+/* ---- plugins: only used to offer the installed ones in the task dialog ---- */
+function renderBi() {
+  const box = $("bi");
+  box.replaceChildren(); box.hidden = !plugins.length;
+  if (!plugins.length) return;
+  box.append("Plugins:");
+  for (const p of plugins) box.append(h("button", { type: "button", title: "Runs tc_main, or write @" + p + ":function for another function", onclick: () => { const cur = f.command.value; f.command.value = cur.startsWith("@") ? cur.replace(/^@\S*/, "@" + p) : "@" + p + " "; f.command.focus(); } }, "@" + p));
+}
+async function loadPlugins() { plugins = (await api("plugins")).available; renderBi(); }
+
+/* ---- dialog ---- */
+const f = $("f");
+let en = true;
+const setEn = (v) => { en = v; $("en").setAttribute("aria-checked", String(v)); $("enl").textContent = v ? "Enabled" : "Paused"; };
+function hint() {
+  const v = f.cron.value, el = $("hint");
+  if (!v.trim()) { el.textContent = ""; el.className = "hint"; return; }
+  const n = nextText(v);
+  el.className = "hint" + (n ? "" : " bad");
+  el.textContent = n ? "Next run " + n.abs + " (" + n.rel + "), server time" + (tzName ? " " + tzName : "") : "Not a valid schedule. Use 5 fields, for example */5 * * * *";
+}
+function edit(t) {
+  editing = t ? t.id : 0;
+  $("dt").textContent = t ? "Edit task" : "New task";
+  f.reset(); $("preset").value = "";
+  f.name.value = t ? t.name : ""; f.cron.value = t ? t.cron : ""; f.command.value = t ? t.command : "";
+  f.timeout_s.value = t ? t.timeout_s : 3600; setEn(t ? !!t.enabled : true); hint();
+  guard(loadPlugins)();
+  $("dlg").showModal(); f.name.focus();
+}
+$("new").onclick = () => edit(null);
+$("cancel").onclick = () => $("dlg").close();
+$("en").onclick = () => setEn(!en);
+$("preset").onchange = (e) => { if (e.target.value) { f.cron.value = e.target.value; hint(); } };
+f.cron.oninput = hint;
+$("q").oninput = (e) => { query = e.target.value; renderTasks(); };
+f.onsubmit = guard(async (e) => {
+  e.preventDefault();
+  if (!parseCron(f.cron.value)) { hint(); f.cron.focus(); return; }
+  const body = { name: f.name.value, cron: f.cron.value.trim(), command: f.command.value, timeout_s: f.timeout_s.value, enabled: en ? "1" : "0" };
+  const r = await api(editing ? "tasks/" + editing + "/update" : "tasks", body);
+  $("dlg").close(); toast("Task saved"); sel = editing || r.id; selRun = 0; runOut = null; await load();
+});
+
+(async () => {
+  try { const i = await api("info"); off = i.utc_offset_s; tzName = i.tz; $("tz").textContent = "Server time: " + i.tz; } catch (e) { toast(e.message, true); }
+  tick();
+})();
+</script>
+</body>
+</html>

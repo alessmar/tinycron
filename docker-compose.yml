@@ -1,0 +1,24 @@
+# Start:  docker compose up -d --build
+# There is no login, so the port is published on the loopback address unless you choose another one:
+#   BIND_ADDRESS="$(tailscale ip -4)" docker compose up -d --build
+#
+# Secrets: put one file per variable in ./secrets and declare them in docker-compose.override.yml, which Compose
+# merges automatically (see "Secrets" in the README). Each file is mounted read-only at /run/secrets/<name> and
+# tinycron exposes it as an environment variable of the same name.
+services:
+  tinycron:
+    build: .
+    image: tinycron
+    container_name: tinycron
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    volumes:
+      - tinycron-data:/data
+      - tinycron-plugins:/plugins
+
+volumes:
+  tinycron-data:
+    name: tinycron-data
+  tinycron-plugins:
+    name: tinycron-plugins

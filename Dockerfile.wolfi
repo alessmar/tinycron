@@ -1,0 +1,31 @@
+# Wolfi (Chainguard) is a glibc distribution that is rebuilt and patched continuously. The free images are only
+# published as :latest, so builds float with it; pin a digest (`@sha256:...`) in WOLFI to freeze the base.
+ARG WOLFI=cgr.dev/chainguard/wolfi-base
+
+FROM ${WOLFI} AS build
+RUN apk add --no-cache build-base cmake pkgconf git python3 linux-headers \
+      sqlite-dev curl-dev openssl-dev zlib-dev brotli-dev libdeflate-dev
+ARG LWAN_COMMIT=75709c9b0395451a47b6f49dd9cdd3abaffaccef
+# lwan's url_decode_full() copies the tail of a form value with stpcpy() over an overlapping buffer (undefined
+# behaviour): it turned "%40myip" into "@mpip". Replace it with memmove; the grep fails the build if the patch misses.
+RUN git clone https://github.com/lpereira/lwan.git /lwan && git -C /lwan checkout ${LWAN_COMMIT} \
+    && sed -i 's|outptr = stpcpy(outptr, inptr);|{ size_t tail = strlen(inptr); memmove(outptr, inptr, tail + 1); outptr += tail; }|' /lwan/src/lib/lwan-request.c \
+    && grep -q 'memmove(outptr, inptr' /lwan/src/lib/lwan-request.c \
+    && cmake -S /lwan -B /lwan/build -DCMAKE_BUILD_TYPE=Release -DMTUNE_NATIVE=OFF \
+    && cmake --build /lwan/build --target lwan-static -j"$(nproc)"
+COPY . /src
+RUN cmake -S /src -B /build -DLWAN_SRC=/lwan -DLWAN_BUILD=/lwan/build && cmake --build /build -j"$(nproc)" \
+    && cd /build && ctest --output-on-failure
+
+# The base already has glibc (with its name-service modules), OpenSSL, brotli, zlib, CA certificates and the nobody
+# user. Only what tinycron and the plugins link to on top of that is installed.
+FROM ${WOLFI}
+RUN apk add --no-cache sqlite-libs libcurl-openssl4 libdeflate-libs tzdata \
+    && mkdir /data /plugins && chown 65534:65534 /data /plugins
+COPY --from=build /build/tinycron /usr/local/bin/
+COPY --from=build /build/plugins/ /usr/local/lib/tinycron/plugins/
+ENV TZ=Europe/Rome TINYCRON_DB=/data/tinycron.db TINYCRON_LISTEN=0.0.0.0:8080 TINYCRON_PLUGINS=/usr/local/lib/tinycron/plugins:/plugins
+VOLUME /data /plugins
+USER 65534:65534
+EXPOSE 8080
+CMD ["tinycron"]

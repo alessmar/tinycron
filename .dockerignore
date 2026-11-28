@@ -1,0 +1,7 @@
+build
+*.db
+*.db-*
+.git
+.env
+secrets
+docker-compose.override.yml
