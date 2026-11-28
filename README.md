@@ -1,5 +1,12 @@
 # tinycron
 
+[![CI](https://github.com/alessmar/tinycron/actions/workflows/ci.yml/badge.svg)](https://github.com/alessmar/tinycron/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/alessmar/tinycron)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/alessmar/tinycron)](https://github.com/alessmar/tinycron/commits/main)
+![Language](https://img.shields.io/github/languages/top/alessmar/tinycron)
+![Docker image](https://img.shields.io/badge/docker%20image-~27%20MB-2496ED?logo=docker&logoColor=white)
+![RAM](https://img.shields.io/badge/RAM-~5%20MB%20idle-success)
+
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
 every run. C, [lwan](https://lwan.ws), SQLite. About 5 MB RSS at idle.
 
@@ -239,6 +246,17 @@ Build lwan first with the same fix as the Dockerfile, otherwise form values can 
 Then build and test tinycron and its plugins (the plugins land in `build/plugins/`):
 
     cmake -S . -B build -DLWAN_SRC=<lwan src> -DLWAN_BUILD=<lwan build> && cmake --build build && ctest --test-dir build
+
+## Tests
+
+The Docker build compiles the code and runs the unit tests (`ctest`): the cron matcher, and any test you add as
+`tests/test_*.c`. `tests/smoke.sh` then starts a built image and checks it end to end: the UI and the API, a task
+running, its output and exit code, the command recorded for every run, timeouts, input validation, concurrent runs
+(none stuck, no errors) and a clean `docker stop`. It needs `docker`, `curl` and `jq` and no outbound network:
+
+    docker build -t tinycron . && tests/smoke.sh tinycron
+
+GitHub Actions (`.github/workflows/ci.yml`) does this for both Dockerfiles on every push and pull request.
 
 ## License
 
