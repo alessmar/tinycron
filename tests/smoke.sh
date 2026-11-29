@@ -11,7 +11,15 @@ URL=http://127.0.0.1:$PORT
 H='X-Requested-With: tinycron'
 fails=0
 
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup() {
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then # whatever went wrong, show what the server said
+        echo "--- container state: $(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$NAME" 2>&1)"
+        echo "--- container log (last 40 lines):"
+        docker logs "$NAME" 2>&1 | tail -40
+    fi
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 ok()  { printf '  ok   %s\n' "$1"; }
@@ -40,7 +48,9 @@ echo "start"
 for _ in $(seq 1 40); do curl -fsS -o /dev/null "$URL/" 2>/dev/null && break || sleep 0.5; done
 expect "UI is served" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/")" 200
 expect "API refuses a request without the CSRF header" "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/tasks")" 401
-expect "bundled plugin is listed" "$(api "$URL/api/plugins" | jq -r '.available | index("public_ip") != null')" true
+plugins=$(api "$URL/api/plugins")
+expect "bundled plugin is listed" "$(echo "$plugins" | jq -r '.available | index("public_ip") != null')" true || true
+echo "$plugins" | jq -e '.available | index("public_ip") != null' >/dev/null || echo "  /api/plugins answered: $plugins"
 
 echo "tasks and runs"
 id=$(new_task "hello" 'echo hello; echo "uid=$(id -u)"')
@@ -95,8 +105,7 @@ took=$(($(date +%s) - start))
 expect "it exited cleanly" "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" 0
 
 if [ "$fails" -ne 0 ]; then
-    echo "$fails check(s) failed. Container log:"
-    docker logs "$NAME" 2>&1 | tail -30
+    echo "$fails check(s) failed"
     exit 1
 fi
 echo "all checks passed"
