@@ -60,9 +60,8 @@ There is no package manager and no other userland. It runs as `nobody`.
   stage; the same `ldd` loop copies what the binaries need.
 - **Base updates:** `gcr.io/distroless/static-debian12` is a moving tag, so a rebuild picks up the newest base. To
   freeze it, replace the tag with a digest (`...static-debian12@sha256:...`) in the last `FROM` line.
-- **Other bases:** `Dockerfile.wolfi` builds the same app on `cgr.dev/chainguard/wolfi-base` (about 45 MB, with `apk`
-  available for derived images). Distroless `base-debian12` plus the missing libraries came to about 37 MB, so
-  `static` with only the needed glibc pieces is the smaller choice.
+- **Other bases:** distroless `base-debian12` plus the missing libraries came to about 37 MB, so `static` with only
+  the needed glibc pieces is the smaller choice.
 
 ## Secrets
 
@@ -256,7 +255,7 @@ running, its output and exit code, the command recorded for every run, timeouts,
 
     docker build -t tinycron . && tests/smoke.sh tinycron
 
-GitHub Actions (`.github/workflows/ci.yml`) does this for both Dockerfiles on every push and pull request.
+GitHub Actions (`.github/workflows/ci.yml`) does this on every push and pull request.
 
 ## License
 
