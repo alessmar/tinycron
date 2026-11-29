@@ -12,7 +12,7 @@ services:
     container_name: tinycron
     restart: unless-stopped
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:8080:8080"
+      - "${BIND_ADDRESS:-127.0.0.1}:7172:7172"
     volumes:
       - tinycron-data:/data
       - tinycron-plugins:/plugins

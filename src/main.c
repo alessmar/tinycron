@@ -662,6 +662,8 @@ static enum lwan_http_status get_run(struct lwan_response *r, sqlite3_int64 id)
     return HTTP_OK;
 }
 
+static int last_plugin_dir(char *out, size_t cap);
+
 static void plugins_json(struct lwan_strbuf *b)
 {
     char list[4096], *save = NULL;
@@ -692,7 +694,122 @@ static void plugins_json(struct lwan_strbuf *b)
         if (n >= 0)
             free(ents);
     }
-    lwan_strbuf_append_strz(b, "]}");
+    /* Uploaded plugins live in the last directory: those can be removed, and it decides whether uploading works. */
+    char up[PATH_MAX];
+    int can_upload = last_plugin_dir(up, sizeof up) && access(up, W_OK | X_OK) == 0;
+    lwan_strbuf_append_strz(b, "],\"removable\":[");
+    first = 1;
+    struct dirent **ents;
+    int n = can_upload ? scandir(up, &ents, NULL, alphasort) : -1;
+    for (int i = 0; i < n; i++) {
+        const char *f = ents[i]->d_name;
+        size_t l = strlen(f);
+        char base[64];
+        if (l > 3 && l - 3 < sizeof base && !strcmp(f + l - 3, ".so")) {
+            memcpy(base, f, l - 3);
+            base[l - 3] = 0;
+            if (ident_ok(base)) {
+                if (!first)
+                    lwan_strbuf_append_char(b, ',');
+                first = 0;
+                jstr(b, base);
+            }
+        }
+        free(ents[i]);
+    }
+    if (n >= 0)
+        free(ents);
+    lwan_strbuf_append_printf(b, "],\"upload\":%s}", can_upload ? "true" : "false");
+}
+
+/* ---- plugin upload: the .so is the raw request body ---- */
+
+#define UPLOAD_MAX (4u * 1024 * 1024) /* a plugin is a few tens of KB; this is only a sanity cap */
+#if defined(__x86_64__)
+#define ELF_MACHINE 62
+#elif defined(__aarch64__)
+#define ELF_MACHINE 183
+#else
+#define ELF_MACHINE 0 /* unknown architecture: the machine check is skipped */
+#endif
+
+/* Uploads go to the last directory of TINYCRON_PLUGINS: in the image that is /plugins (a volume), while the
+ * shipped plugins sit in an earlier, read-only one. */
+static int last_plugin_dir(char *out, size_t cap)
+{
+    const char *all = plugin_dirs(), *last = strrchr(all, ':');
+    last = last ? last + 1 : all;
+    if (!*last || strlen(last) >= cap)
+        return 0;
+    snprintf(out, cap, "%s", last);
+    return 1;
+}
+
+/* A 64-bit little-endian ELF shared object built for this CPU: enough to refuse text files and other junk. The
+ * real test, loading it, can only happen in the child that runs a task (the web process never dlopen()s). */
+static int elf_shared_object_ok(const unsigned char *b, size_t n)
+{
+    if (n < 64 || memcmp(b, "\177ELF", 4) || b[4] != 2 || b[5] != 1)
+        return 0;
+    unsigned type = (unsigned)b[16] | (unsigned)b[17] << 8, machine = (unsigned)b[18] | (unsigned)b[19] << 8;
+    return type == 3 && (!ELF_MACHINE || machine == ELF_MACHINE);
+}
+
+static enum lwan_http_status upload_plugin(struct lwan_request *rq, struct lwan_response *r, const char *name)
+{
+    const struct lwan_value *body = lwan_request_get_request_body(rq);
+    char dir[PATH_MAX], dst[PATH_MAX + 64], tmp[PATH_MAX + 32], other[PATH_MAX + 64];
+
+    if (!ident_ok(name))
+        return fail(r, HTTP_BAD_REQUEST, "plugin names use A-Z a-z 0-9 _ - (1 to 40 characters)");
+    if (!body || !body->len)
+        return fail(r, HTTP_BAD_REQUEST, "send the .so file as the request body");
+    if (body->len > UPLOAD_MAX)
+        return fail(r, HTTP_TOO_LARGE, "the plugin is larger than 4 MB");
+    if (!elf_shared_object_ok((const unsigned char *)body->value, body->len))
+        return fail(r, HTTP_BAD_REQUEST, "not a 64-bit ELF shared object (.so) for this machine");
+    if (!last_plugin_dir(dir, sizeof dir) || access(dir, W_OK | X_OK))
+        return fail(r, HTTP_FORBIDDEN, "no writable plugins directory (the last entry of TINYCRON_PLUGINS)");
+    snprintf(dst, sizeof dst, "%s/%s.so", dir, name);
+    if (plugin_find(name, other, sizeof other) && strcmp(other, dst))
+        return fail(r, HTTP_BAD_REQUEST, "a plugin with that name ships with tinycron and cannot be replaced");
+
+    snprintf(tmp, sizeof tmp, "%s/.upload-XXXXXX", dir);
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0)
+        return fail(r, HTTP_INTERNAL_ERROR, "cannot create a file in the plugins directory");
+    size_t done = 0;
+    while (done < body->len) {
+        ssize_t w = write(fd, body->value + done, body->len - done);
+        if (w <= 0 && errno != EINTR)
+            break;
+        if (w > 0)
+            done += (size_t)w;
+    }
+    /* Written beside the target and renamed, so a task never loads a half-written file, and a run that has the old
+     * file mapped keeps its own copy. */
+    int ok = done == body->len && fchmod(fd, 0755) == 0 && fsync(fd) == 0;
+    close(fd);
+    if (!ok || rename(tmp, dst) != 0) {
+        unlink(tmp);
+        return fail(r, HTTP_INTERNAL_ERROR, "cannot write the plugin file");
+    }
+    lwan_strbuf_append_printf(r->buffer, "{\"ok\":true,\"name\":\"%s\",\"size\":%zu}", name, body->len);
+    return HTTP_OK;
+}
+
+static enum lwan_http_status delete_plugin(struct lwan_response *r, const char *name)
+{
+    char dir[PATH_MAX], path[PATH_MAX + 64];
+    if (!ident_ok(name))
+        return fail(r, HTTP_BAD_REQUEST, "bad plugin name");
+    if (!last_plugin_dir(dir, sizeof dir))
+        return fail(r, HTTP_NOT_FOUND, "not an uploaded plugin");
+    snprintf(path, sizeof path, "%s/%s.so", dir, name);
+    if (unlink(path) != 0)
+        return fail(r, errno == ENOENT ? HTTP_NOT_FOUND : HTTP_FORBIDDEN, "not an uploaded plugin, or not removable");
+    lwan_strbuf_append_strz(r->buffer, "{\"ok\":true}");
+    return HTTP_OK;
 }
 
 LWAN_HANDLER_ROUTE(api, "/api")
@@ -719,6 +836,18 @@ LWAN_HANDLER_ROUTE(api, "/api")
     if (get && !strcmp(p, "plugins")) {
         plugins_json(response->buffer);
         return HTTP_OK;
+    }
+    if (post && !strncmp(p, "plugins/", 8)) {
+        size_t n = strcspn(p + 8, "/");
+        char name[64];
+        if (n >= sizeof name)
+            return fail(response, HTTP_BAD_REQUEST, "bad plugin name");
+        snprintf(name, sizeof name, "%.*s", (int)n, p + 8);
+        if (!p[8 + n])
+            return upload_plugin(request, response, name);
+        if (!strcmp(p + 8 + n, "/delete"))
+            return delete_plugin(response, name);
+        return fail(response, HTTP_NOT_FOUND, "unknown endpoint");
     }
     if (get && !strcmp(p, "info")) { /* lets the UI compute "next run" in the server's zone */
         time_t now = time(NULL);
@@ -833,8 +962,9 @@ int main(int argc, char **argv)
 
     struct lwan l;
     struct lwan_config cfg = *lwan_get_default_config();
-    cfg.listener = (char *)(getenv("TINYCRON_LISTEN") ? getenv("TINYCRON_LISTEN") : "127.0.0.1:8080");
+    cfg.listener = (char *)(getenv("TINYCRON_LISTEN") ? getenv("TINYCRON_LISTEN") : "127.0.0.1:7172");
     cfg.n_threads = 2;              /* low memory footprint */
+    cfg.max_post_data_size = UPLOAD_MAX + 64 * 1024; /* lwan's default of ~40 KB would refuse a plugin upload */
     cfg.max_file_descriptors = 1024; /* lwan sizes per-fd tables from this */
     lwan_init_with_config(&l, &cfg);
     lwan_detect_url_map(&l);

@@ -123,6 +123,11 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
 .chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--mut);margin-top:-4px}
 .chips button{border:1px solid var(--line);border-radius:6px;background:var(--soft);padding:2px 8px;font:12px ui-monospace,Menlo,Consolas,monospace}
 .chips button:hover{border-color:var(--acc);color:var(--acc)}
+.plist{border:1px solid var(--line);border-radius:8px;padding:0 12px}
+.plrow{display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
+.plrow:last-child{border-bottom:0}
+.pup{display:grid;gap:16px}
+.pup .hint{margin-top:0}
 #toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;font-size:13px;max-width:90vw;z-index:20}
 #toast.err{background:var(--bad);color:#fff}
 </style>
@@ -135,6 +140,7 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
 </svg>
 
@@ -143,6 +149,7 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
   <div class="stats" id="stats"></div>
   <div class="grow"></div>
   <label class="search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><input id="q" type="search" placeholder="Search tasks" aria-label="Search tasks"></label>
+  <button class="btn" id="plug"><svg class="i" aria-hidden="true"><use href="#i-upload"/></svg>Plugins</button>
   <button class="btn" id="new"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New task</button>
 </div></header>
 
@@ -179,6 +186,20 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
       <label>Status<span class="en"><button type="button" class="sw" id="en" role="switch" aria-checked="true" aria-label="Enabled"><span></span></button><span id="enl">Enabled</span></span></label>
     </div>
     <div class="foot"><button type="button" class="btn" id="cancel">Cancel</button><button class="btn p" type="submit">Save task</button></div>
+  </form>
+</dialog>
+<dialog id="pdlg">
+  <form id="pf" method="dialog">
+    <h2>Plugins</h2>
+    <div class="plist" id="plist"></div>
+    <div class="pup" id="pup">
+      <label>Upload a plugin (.so file)<input type="file" id="pfile" accept=".so,application/octet-stream" required></label>
+      <label>Name (use it in a task as @name)<input id="pname" required maxlength="40" pattern="[A-Za-z0-9_\-]+" autocomplete="off"></label>
+      <div class="hint">A plugin is native code that runs with the server's privileges, like a task's shell command. Build it for this image (see the README). It must be a 64-bit ELF shared object of at most 4 MB.</div>
+      <div class="foot"><button class="btn p" type="submit"><svg class="i" aria-hidden="true"><use href="#i-upload"/></svg>Upload</button></div>
+    </div>
+    <div class="hint" id="pnoup" hidden>Uploads are disabled: there is no writable plugins directory.</div>
+    <div class="foot"><button type="button" class="btn" id="pclose">Close</button></div>
   </form>
 </dialog>
 <div id="toast" role="status" aria-live="polite" hidden></div>
@@ -387,7 +408,41 @@ function renderBi() {
   box.append("Plugins:");
   for (const p of plugins) box.append(h("button", { type: "button", title: "Runs tc_main, or write @" + p + ":function for another function", onclick: () => { const cur = f.command.value; f.command.value = cur.startsWith("@") ? cur.replace(/^@\S*/, "@" + p) : "@" + p + " "; f.command.focus(); } }, "@" + p));
 }
-async function loadPlugins() { plugins = (await api("plugins")).available; renderBi(); }
+let pinfo = { available: [], removable: [], upload: false };
+async function loadPlugins() { pinfo = await api("plugins"); plugins = pinfo.available; renderBi(); }
+async function apiRaw(path, body) { // the request body is the file itself
+  const r = await fetch("/api/" + path, { method: "POST", cache: "no-store", headers: { "X-Requested-With": "tinycron", "Content-Type": "application/octet-stream" }, body });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || (r.status === 413 ? "The file is larger than 4 MB" : r.statusText));
+  return j;
+}
+function renderPluginList() {
+  const box = $("plist");
+  box.replaceChildren();
+  if (!pinfo.available.length) box.append(h("div", { class: "empty" }, "No plugins installed."));
+  for (const p of pinfo.available) {
+    const mine = pinfo.removable.includes(p);
+    box.append(h("div", { class: "plrow" }, h("span", { class: "chip mono" }, "@" + p), h("span", { class: "kv" }, mine ? "uploaded" : "built in"), h("span", { style: "flex:1" }),
+      mine ? h("button", { type: "button", class: "ib", title: "Remove " + p, "aria-label": "Remove plugin " + p,
+        onclick: guard(async () => { if (confirm('Remove the plugin "' + p + '"? Tasks that use it will fail.')) { await api("plugins/" + encodeURIComponent(p) + "/delete", {}); toast("Plugin removed"); await loadPlugins(); renderPluginList(); } }) }, ico("trash")) : null));
+  }
+  $("pup").hidden = !pinfo.upload; $("pnoup").hidden = pinfo.upload;
+}
+$("plug").onclick = guard(async () => { await loadPlugins(); renderPluginList(); $("pdlg").showModal(); });
+$("pclose").onclick = () => $("pdlg").close();
+$("pfile").onchange = (e) => { // suggest a name from the file name
+  const file = e.target.files[0];
+  if (file && !$("pname").value) $("pname").value = file.name.replace(/\.so$/, "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+};
+$("pf").onsubmit = guard(async (e) => {
+  e.preventDefault();
+  const file = $("pfile").files[0], name = $("pname").value.trim();
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) throw new Error("The file is larger than 4 MB");
+  await apiRaw("plugins/" + encodeURIComponent(name), file);
+  toast("Uploaded @" + name); $("pfile").value = ""; $("pname").value = "";
+  await loadPlugins(); renderPluginList();
+});
 
 /* ---- dialog ---- */
 const f = $("f");

@@ -14,7 +14,7 @@ every run. C, [lwan](https://lwan.ws), SQLite. About 5 MB RSS at idle.
 
 - Web UI to create, edit, pause, run and delete tasks, with a cron schedule, a timeout and a "next run" preview.
 - Every run keeps its output, exit code, duration and the exact command it executed.
-- Tasks are shell commands, or C plugins loaded on demand.
+- Tasks are shell commands, or C plugins loaded on demand. Plugins can be uploaded from the UI.
 - One static-ish binary, SQLite storage, about 5 MB of RSS at idle and a Docker image of about 27 MB.
 
 ## Run
@@ -24,19 +24,19 @@ to a private address you trust (a VPN or Tailscale address, say) with `BIND_ADDR
 
     docker build -t tinycron .
     docker run -d --name tinycron --restart unless-stopped \
-      -p 127.0.0.1:8080:8080 -v tinycron-data:/data -v tinycron-plugins:/plugins tinycron
+      -p 127.0.0.1:7172:7172 -v tinycron-data:/data -v tinycron-plugins:/plugins tinycron
 
 With Docker Compose instead: `docker compose up -d --build`, or
 `BIND_ADDRESS="$(tailscale ip -4)" docker compose up -d --build` to publish it on another address.
 
-Open `http://127.0.0.1:8080` (or the address you bound). Anyone who can reach the port can run commands on the host,
+Open `http://127.0.0.1:7172` (or the address you bound). Anyone who can reach the port can run commands on the host,
 so restrict it, for example with a firewall or a Tailscale ACL. The API requires an `X-Requested-With: tinycron`
 header, which stops a web page open in a browser on the same network from posting tasks cross-origin.
 
 | Env var | Default | Meaning |
 |---|---|---|
 | `TINYCRON_DB` | `tinycron.db` | SQLite file (tasks and run logs) |
-| `TINYCRON_LISTEN` | `127.0.0.1:8080` | listen address (the image sets `0.0.0.0:8080`) |
+| `TINYCRON_LISTEN` | `127.0.0.1:7172` | listen address (the image sets `0.0.0.0:7172`) |
 | `TINYCRON_SECRETS` | `/run/secrets` | directory whose files become environment variables |
 | `TINYCRON_PLUGINS` | `plugins/` next to the binary | plugin directories, separated by `:` (earlier ones win). The image uses the shipped directory plus `/plugins` |
 
@@ -58,8 +58,14 @@ There is no package manager and no other userland. It runs as `nobody`.
 - **Plugin libraries:** a plugin can only link libraries that are in the image: glibc, libm, libcurl and its
   dependencies, OpenSSL, SQLite, zlib, brotli and libdeflate. To add another one, install its package in the `rootfs`
   stage; the same `ldd` loop copies what the binaries need.
-- **Base updates:** `gcr.io/distroless/static-debian12` is a moving tag, so a rebuild picks up the newest base. To
-  freeze it, replace the tag with a digest (`...static-debian12@sha256:...`) in the last `FROM` line.
+- **Pinned bases:** every image used by the build is pinned by its sha256 digest (the tag is kept for readability):
+  `debian:bookworm-slim` (the build stage and the stage that collects the libraries) and
+  `gcr.io/distroless/static-debian12` (the final image) in the `Dockerfile`, and the BuildKit image that the CI's
+  buildx runs in `.github/workflows/ci.yml`. Dependabot (`.github/dependabot.yml`) opens a weekly pull request when a
+  digest moves, and the CI has to pass before it is merged. To update by hand:
+  `docker buildx imagetools inspect debian:bookworm-slim` prints the new `Digest:` to paste in. The apt packages the
+  `rootfs` stage installs (SQLite, libcurl and friends) are the part that is not pinned: they come from the pinned
+  Debian image's repositories at build time, so rebuilding picks up Debian security updates.
 - **Other bases:** distroless `base-debian12` plus the missing libraries came to about 37 MB, so `static` with only
   the needed glibc pieces is the smaller choice.
 
@@ -186,11 +192,31 @@ Compile it for the machine that will run it:
 To ship a plugin with the repo instead, put the source in `plugins/`. The build places the result in the `plugins/`
 directory of the build tree, which the image copies.
 
+### Upload a plugin
+
+Open **Plugins** in the header, choose the `.so` file, check the name that is suggested from the file name, and press
+Upload. The plugin shows up in the list as "uploaded" (with a remove button) and as a chip in the task dialog, ready to
+use as `@name`. The same from a shell:
+
+    curl -X POST -H 'X-Requested-With: tinycron' --data-binary @hello.so http://127.0.0.1:7172/api/plugins/hello
+    curl -X POST -H 'X-Requested-With: tinycron' -d '' http://127.0.0.1:7172/api/plugins/hello/delete
+
+Rules: the body must be a 64-bit ELF shared object for the machine the server runs on and at most 4 MB, and the name
+uses `A-Z a-z 0-9 _ -` (1 to 40 characters). The file is written next to its destination and renamed into place, so a
+run never loads a half-written plugin, and uploading the same name again replaces it. It goes to the last directory of
+`TINYCRON_PLUGINS` (`/plugins` in the image, the volume), so it survives restarts and image updates. A plugin that
+ships with tinycron cannot be replaced or removed this way. The server never loads the file itself, so a broken
+plugin only shows up when a task runs it (`cannot load plugin ...` in that run's log).
+
+Uploading code is not a new kind of access: a task already runs any shell command with the same privileges. But it is
+code from whoever can reach the page, so the same advice applies: bind the port to a network you trust.
+
 ### Where to put it
 
 | Setup | Put the `.so` in |
 |---|---|
-| Docker, named volume (recommended) | the `/plugins` directory, backed by the `tinycron-plugins` volume |
+| Any setup | upload it in the UI (**Plugins**) or with the API call above |
+| Docker, named volume | the `/plugins` directory, backed by the `tinycron-plugins` volume |
 | Docker, host directory | any host directory mounted at `/plugins`, for example `-v "$PWD/plugins:/plugins:ro"` |
 | Native binary | `plugins/` next to the `tinycron` binary, or any directories listed in `TINYCRON_PLUGINS` |
 
