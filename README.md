@@ -2,8 +2,6 @@
 
 [![CI](https://github.com/alessmar/tinycron/actions/workflows/ci.yml/badge.svg)](https://github.com/alessmar/tinycron/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/alessmar/tinycron)](LICENSE)
-[![Last commit](https://img.shields.io/github/last-commit/alessmar/tinycron)](https://github.com/alessmar/tinycron/commits/main)
-![Language](https://img.shields.io/github/languages/top/alessmar/tinycron)
 ![Docker image](https://img.shields.io/badge/docker%20image-~27%20MB-2496ED?logo=docker&logoColor=white)
 ![RAM](https://img.shields.io/badge/RAM-~5%20MB%20idle-success)
 
