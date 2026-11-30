@@ -180,8 +180,29 @@ What a plugin can rely on:
   environment, `/` and `nobody`). Calling `exit()` or leaking memory only affects that one run.
 - The file is `<name>.so` with `name` made of `A-Z a-z 0-9 _ -` (1 to 40 characters). Function names are
   `tc_` plus `A-Z a-z 0-9 _` (1 to 40 characters). Only the functions you mean to run need to be exported.
-- A plugin only needs libc plus whatever it links itself. In the image the available libraries are glibc, libm,
-  libcurl, OpenSSL (libssl, libcrypto), libsqlite3, zlib, brotli and libdeflate. For anything else see "The image".
+- A plugin only needs libc plus whatever it links itself, from the libraries listed below. For anything else see
+  "The image".
+
+### Libraries available to plugins
+
+These are the shared libraries in the image (Debian 12 bookworm builds, glibc 2.36). A plugin can link any of them.
+
+| Library | Files | Use |
+|---|---|---|
+| glibc | `libc.so.6`, `libm.so.6`, `libresolv.so.2`, `libnss_dns.so.2`, `libnss_files.so.2`, `libgcc_s.so.1` | C runtime, math, DNS and hosts lookups |
+| libcurl | `libcurl.so.4` | HTTP and HTTPS client, verifies certificates with the CA bundle |
+| OpenSSL 3 | `libssl.so.3`, `libcrypto.so.3` | TLS, hashes, signatures, JWT |
+| SQLite | `libsqlite3.so.0` | embedded database |
+| zlib, brotli, libdeflate | `libz.so.1`, `libbrotlicommon.so.1`, `libbrotlidec.so.1`, `libbrotlienc.so.1`, `libdeflate.so.0` | compression |
+
+libcurl also pulls in its own dependencies, which are in the image too and are not meant to be linked directly:
+zstd, GnuTLS, nettle, hogweed, gmp, p11-kit, libtasn1, libidn2, libunistring, libffi, nghttp2, libssh2, libpsl, librtmp,
+OpenLDAP (`libldap`, `liblber`), Kerberos (`libgssapi_krb5`, `libkrb5`, `libk5crypto`, `libkrb5support`,
+`libcom_err`, `libkeyutils`) and `libsasl2`.
+
+The build stage has the matching development headers for libcurl, OpenSSL, SQLite, zlib, brotli and libdeflate, so a
+plugin placed in `plugins/` compiles in the image build. To build one elsewhere, use the same Debian release or link
+statically.
 
 Compile it for the machine that will run it:
 
