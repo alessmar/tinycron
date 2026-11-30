@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The BuildKit image that buildx runs is pinned by digest too (the tag is the moving "stable" one).
       - uses: docker/setup-buildx-action@v3
