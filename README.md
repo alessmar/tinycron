@@ -24,9 +24,11 @@ every run. C, [lwan](https://lwan.ws), SQLite. About 5 MB RSS at idle.
 There is no login: access control is the network. The port is published on the loopback address by default; bind it
 to a private address you trust (a VPN or Tailscale address, say) with `BIND_ADDRESS`.
 
-    docker build -t tinycron .
     docker run -d --name tinycron --restart unless-stopped \
-      -p 127.0.0.1:7172:7172 -v tinycron-data:/data -v tinycron-plugins:/plugins tinycron
+      -p 127.0.0.1:7172:7172 -v tinycron-data:/data -v tinycron-plugins:/plugins ghcr.io/alessmar/tinycron:latest
+
+The image is published to GitHub Container Registry on every push to `main` (`latest`) and on version tags.
+To build it yourself, run `docker build -t tinycron .` and use `tinycron` as the image name.
 
 With Docker Compose instead: `docker compose up -d --build`, or
 `BIND_ADDRESS="$(tailscale ip -4)" docker compose up -d --build` to publish it on another address.
