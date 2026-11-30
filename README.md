@@ -8,6 +8,10 @@
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
 every run. C, [lwan](https://lwan.ws), SQLite. About 5 MB RSS at idle.
 
+![tinycron: a scheduled task with its run history, output and the command each run executed](docs/screenshot.png)
+
+*Demo data. The address shown is from the documentation range (203.0.113.0/24), not a real one.*
+
 ## Features
 
 - Web UI to create, edit, pause, run and delete tasks, with a cron schedule, a timeout and a "next run" preview.
