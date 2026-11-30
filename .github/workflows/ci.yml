@@ -28,7 +28,7 @@ jobs:
 
       # The build stage compiles lwan and tinycron and runs the unit tests (ctest), so a failing test fails this step.
       - name: Build the image and run the unit tests
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           load: true
