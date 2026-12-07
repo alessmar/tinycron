@@ -67,7 +67,7 @@ jobs:
 
       # latest and the commit sha for main, plus v1.2.3 / 1.2 / 1 for a version tag. It also sets the source label that links the package to this repository.
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
