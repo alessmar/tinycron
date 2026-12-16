@@ -3,7 +3,7 @@
 // inside the server, on the job's thread: Rhai is memory safe, the task timeout stops a script between operations,
 // and the limits below cap what a script can allocate.
 
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, Map, Scope};
+use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnAccess, Map, Scope};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -147,13 +147,31 @@ pub fn compile(src: &str) -> Result<AST, String> {
     Ok(ast)
 }
 
+/// The functions a task can call: not private, taking no parameter or one (the arguments).
+fn entry_points(ast: &AST) -> Vec<String> {
+    let mut v: Vec<String> = ast
+        .iter_functions()
+        // closures compile to functions named anon$<hash>
+        .filter(|f| f.access != FnAccess::Private && f.params.len() <= 1 && !f.name.starts_with("anon$"))
+        .map(|f| f.name.to_string())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The functions a task can call in the script at path, empty when it does not compile.
+pub fn functions(path: &str) -> Vec<String> {
+    std::fs::read_to_string(path).ok().and_then(|s| compile(&s).ok()).map(|a| entry_points(&a)).unwrap_or_default()
+}
+
 /// Why "@name:func" cannot run from the script at path, or None.
 pub fn check(path: &str, func: &str) -> Option<String> {
     let src = std::fs::read_to_string(path).map_err(|e| e.to_string());
     match src.and_then(|s| compile(&s)) {
         Err(e) => Some(format!("the plugin script does not compile: {e}")),
-        Ok(ast) if !ast.iter_functions().any(|f| f.name == func && f.params.len() <= 1) => {
-            Some(format!("the plugin script has no function {func}(args)"))
+        Ok(ast) if !entry_points(&ast).iter().any(|f| f == func) => {
+            Some(format!("the plugin script has no public function {func}(args)"))
         }
         Ok(_) => None,
     }
@@ -208,6 +226,12 @@ pub fn run(path: &str, func: &str, args: Vec<String>, deadline: Instant, out: &O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_points_skip_private_closures_and_multi_param() {
+        let ast = compile("fn main(args) { let f = |x| x; f.call(1) } fn other() {} private fn helper() {} fn two(a, b) {}").unwrap();
+        assert_eq!(entry_points(&ast), ["main", "other"]);
+    }
 
     fn go(src: &str, func: &str, args: &[&str], secs: u64) -> (i32, bool, String) {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

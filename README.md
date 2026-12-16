@@ -122,9 +122,10 @@ whose command starts with `@` runs one function:
 | `@backup:db` | `db` from `backup.rhai` |
 | `@backup:files /srv /home` | `files`, with `/srv` and `/home` as arguments |
 
-So one file can hold several jobs. The server only lists the files, so a new one shows up as a chip in the task
-dialog without a restart. There is nothing to register. Saving a task compiles the script and checks that the
-function exists.
+So one file can hold several jobs. In the task dialog you pick the plugin and the function from two dropdowns and
+type the arguments; the dialog writes the command for you. The server only lists the files, so a new one shows up
+without a restart. There is nothing to register. Saving a task compiles the script and checks that the function
+exists.
 
 A script can only do what the functions below allow: it has no file, process or socket access of its own. Its HTTP
 calls and email still go out with the server's network access and see its secrets through `env`, so only install
@@ -151,6 +152,8 @@ Rhai is memory safe, so a script cannot crash the server, and the task timeout s
 
 - A function takes no parameter or one, `args`: the words after the plugin name, as an array of strings. There is no
   shell, so no quoting, globbing or `$VAR`.
+- Mark helpers `private fn`: tasks cannot call them and the Function dropdown leaves them out. Functions with two or
+  more parameters are left out too.
 - The return value is the exit code: nothing or `true` is a success (0), `false` is 1, an integer is itself.
   `throw "message"` fails the run and puts the message in its log. A run stopped by its timeout gets 137.
 - `print` (and `debug`) write a line to the run log (the first 64 KB is kept). Do not print secrets.

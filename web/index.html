@@ -120,9 +120,6 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
 .foot{display:flex;justify-content:flex-end;gap:8px}
 .en{display:flex;align-items:center;gap:8px;font-weight:500;color:var(--fg);height:36px}
 
-.chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--mut);margin-top:-4px}
-.chips button{border:1px solid var(--line);border-radius:6px;background:var(--soft);padding:2px 8px;font:12px ui-monospace,Menlo,Consolas,monospace}
-.chips button:hover{border-color:var(--acc);color:var(--acc)}
 .plist{border:1px solid var(--line);border-radius:8px;padding:0 12px}
 .plrow{display:flex;align-items:center;gap:12px;padding:8px 0;border-bottom:1px solid var(--line)}
 .plrow:last-child{border-bottom:0}
@@ -179,8 +176,11 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
       </select></label>
     </div>
     <div class="hint" id="hint"></div>
-    <label>Command (@plugin or @plugin:function, optionally followed by arguments)<textarea name="command" rows="3" required spellcheck="false"></textarea></label>
-    <div class="chips" id="bi" hidden></div>
+    <div class="two">
+      <label>Plugin<select name="plugin" required></select></label>
+      <label>Function<select name="fn" required></select></label>
+    </div>
+    <label>Arguments (optional, separated by spaces)<input name="args" class="mono" autocomplete="off" spellcheck="false"></label>
     <div class="two">
       <label>Timeout (seconds)<input name="timeout_s" type="number" min="1" max="86400" value="3600"></label>
       <label>Status<span class="en"><button type="button" class="sw" id="en" role="switch" aria-checked="true" aria-label="Enabled"><span></span></button><span id="enl">Enabled</span></span></label>
@@ -218,7 +218,7 @@ const h = (tag, a = {}, ...kids) => {
 const ico = (n) => { const s = document.createElementNS(NS, "svg"), u = document.createElementNS(NS, "use");
   s.setAttribute("class", "i"); s.setAttribute("aria-hidden", "true"); u.setAttribute("href", "#i-" + n); s.append(u); return s; };
 
-let plugins = [], tasks = [], sel = 0, selRun = 0, runs = [], runOut = null, off = 0, tzName = "", editing = 0, query = "";
+let tasks = [], sel = 0, selRun = 0, runs = [], runOut = null, off = 0, tzName = "", editing = 0, query = "";
 
 /* ---- api ---- */
 async function api(path, body) {
@@ -400,16 +400,22 @@ async function tick() {
   setTimeout(tick, tasks.some((t) => active(t.last_status)) ? 1500 : 5000);
 }
 
-/* ---- plugins: only used to offer the installed ones in the task dialog ---- */
-function renderBi() {
-  const box = $("bi");
-  box.replaceChildren(); box.hidden = !plugins.length;
-  if (!plugins.length) return;
-  box.append("Plugins:");
-  for (const p of plugins) box.append(h("button", { type: "button", title: "Runs tc_main, or write @" + p + ":function for another function", onclick: () => { const cur = f.command.value; f.command.value = cur.startsWith("@") ? cur.replace(/^@\S*/, "@" + p) : "@" + p + " "; f.command.focus(); } }, "@" + p));
+/* ---- plugins: the task dialog picks a plugin and one of its public functions ---- */
+const opt = (v, label) => h("option", { value: v }, label || v);
+function fillPlugins(cur) { // keeps a plugin the task names even if it is gone, so editing does not silently change it
+  const av = pinfo.available;
+  f.plugin.replaceChildren(opt("", av.length ? "Choose a plugin" : "No plugins installed"), ...av.map((n) => opt(n)));
+  if (cur && !av.includes(cur)) f.plugin.append(opt(cur, cur + " (not installed)"));
+  f.plugin.value = cur || "";
 }
-let pinfo = { available: [], removable: [], upload: false };
-async function loadPlugins() { pinfo = await api("plugins"); plugins = pinfo.available; renderBi(); }
+function fillFns(cur) {
+  const fns = (pinfo.functions || {})[f.plugin.value] || [];
+  f.fn.replaceChildren(...fns.map((n) => opt(n)));
+  if (cur && !fns.includes(cur)) f.fn.append(opt(cur, cur + " (not found)"));
+  f.fn.value = cur || (fns.includes("main") ? "main" : fns[0] || "");
+}
+let pinfo = { available: [], functions: {}, removable: [], upload: false };
+async function loadPlugins() { pinfo = await api("plugins"); }
 async function apiRaw(path, body) { // the request body is the file itself
   const r = await fetch("/api/" + path, { method: "POST", cache: "no-store", headers: { "X-Requested-With": "tinycron", "Content-Type": "application/octet-stream" }, body });
   const j = await r.json().catch(() => ({}));
@@ -459,9 +465,12 @@ function edit(t) {
   editing = t ? t.id : 0;
   $("dt").textContent = t ? "Edit task" : "New task";
   f.reset(); $("preset").value = "";
-  f.name.value = t ? t.name : ""; f.cron.value = t ? t.cron : ""; f.command.value = t ? t.command : "";
+  f.name.value = t ? t.name : ""; f.cron.value = t ? t.cron : "";
+  const m = t && /^@([^\s:]+)(?::(\S+))?\s*([\s\S]*)$/.exec(t.command); // "@plugin[:function] arguments"
+  const pick = () => { fillPlugins(m ? m[1] : ""); fillFns(m ? m[2] || "main" : ""); };
+  f.args.value = m ? m[3] : ""; pick();
   f.timeout_s.value = t ? t.timeout_s : 3600; setEn(t ? !!t.enabled : true); hint();
-  guard(loadPlugins)();
+  guard(async () => { await loadPlugins(); pick(); })();
   $("dlg").showModal(); f.name.focus();
 }
 $("new").onclick = () => edit(null);
@@ -469,11 +478,14 @@ $("cancel").onclick = () => $("dlg").close();
 $("en").onclick = () => setEn(!en);
 $("preset").onchange = (e) => { if (e.target.value) { f.cron.value = e.target.value; hint(); } };
 f.cron.oninput = hint;
+f.plugin.onchange = () => fillFns("");
 $("q").oninput = (e) => { query = e.target.value; renderTasks(); };
 f.onsubmit = guard(async (e) => {
   e.preventDefault();
   if (!parseCron(f.cron.value)) { hint(); f.cron.focus(); return; }
-  const body = { name: f.name.value, cron: f.cron.value.trim(), command: f.command.value, timeout_s: f.timeout_s.value, enabled: en ? "1" : "0" };
+  const fn = f.fn.value, args = f.args.value.trim();
+  const command = "@" + f.plugin.value + (fn && fn !== "main" ? ":" + fn : "") + (args ? " " + args : "");
+  const body = { name: f.name.value, cron: f.cron.value.trim(), command, timeout_s: f.timeout_s.value, enabled: en ? "1" : "0" };
   const r = await api(editing ? "tasks/" + editing + "/update" : "tasks", body);
   $("dlg").close(); toast("Task saved"); sel = editing || r.id; selRun = 0; runOut = null; await load();
 });

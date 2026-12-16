@@ -571,7 +571,9 @@ async fn plugins() -> Json<Value> {
     }
     // Uploaded plugins live in the last directory: those can be removed, and it decides whether uploading works.
     let up = last_plugin_dir().filter(|d| access(d, libc::W_OK | libc::X_OK));
-    Json(json!({ "available": available, "removable": up.map(plugin_names).unwrap_or_default(), "upload": up.is_some() }))
+    let functions: serde_json::Map<String, Value> =
+        available.iter().map(|n| (n.clone(), json!(plugin_find(n).map(|p| script::functions(&p)).unwrap_or_default()))).collect();
+    Json(json!({ "available": available, "functions": functions, "removable": up.map(plugin_names).unwrap_or_default(), "upload": up.is_some() }))
 }
 
 async fn upload_plugin(Path(name): Path<String>, body: Bytes) -> ApiResult {
