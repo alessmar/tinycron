@@ -27,7 +27,7 @@ jobs:
         with:
           driver-opts: image=moby/buildkit:buildx-stable-1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
-      # The build stage compiles tinycron and the plugins and runs the unit tests (cargo test, ctest), so a failing test fails this step.
+      # The build stage compiles tinycron and runs the unit tests (cargo test), so a failing test fails this step.
       - name: Build the image and run the unit tests
         uses: docker/build-push-action@v7
         with:

@@ -193,9 +193,9 @@ textarea{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;resize
     <h2>Plugins</h2>
     <div class="plist" id="plist"></div>
     <div class="pup" id="pup">
-      <label>Upload a plugin (.so file)<input type="file" id="pfile" accept=".so,application/octet-stream" required></label>
+      <label>Upload a plugin (.rhai script)<input type="file" id="pfile" accept=".rhai" required></label>
       <label>Name (use it in a task as @name)<input id="pname" required maxlength="40" pattern="[A-Za-z0-9_\-]+" autocomplete="off"></label>
-      <div class="hint">A plugin is native code that runs with the server's privileges, like a task's shell command. Build it for this image (see the README). It must be a 64-bit ELF shared object of at most 4 MB.</div>
+      <div class="hint">A plugin is a Rhai script that defines the functions a task calls (see the README). It can only use the functions tinycron provides, such as HTTP, JSON and email. At most 4 MB.</div>
       <div class="foot"><button class="btn p" type="submit"><svg class="i" aria-hidden="true"><use href="#i-upload"/></svg>Upload</button></div>
     </div>
     <div class="hint" id="pnoup" hidden>Uploads are disabled: there is no writable plugins directory.</div>
@@ -432,7 +432,7 @@ $("plug").onclick = guard(async () => { await loadPlugins(); renderPluginList();
 $("pclose").onclick = () => $("pdlg").close();
 $("pfile").onchange = (e) => { // suggest a name from the file name
   const file = e.target.files[0];
-  if (file && !$("pname").value) $("pname").value = file.name.replace(/\.so$/, "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
+  if (file && !$("pname").value) $("pname").value = file.name.replace(/\.rhai$/, "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40);
 };
 $("pf").onsubmit = guard(async (e) => {
   e.preventDefault();

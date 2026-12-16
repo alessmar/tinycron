@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// tinycron: a cron with a web UI. HTTP API (axum), SQLite store, scheduler and job runner, C plugins.
+// tinycron: a cron with a web UI. HTTP API (axum), SQLite store, scheduler and job runner, Rhai script plugins.
 //
-// One process: the web server and the runner are threads. Each run is a forked child. tokio removes a socket from
-// epoll before closing it, and Rust opens every descriptor close-on-exec, so a job child only ever holds stdin,
-// stdout, stderr (and fd 3 for plugins).
+// One process: the web server and the runner are threads. Script plugins run on a job thread; a shell command runs
+// in a forked child. Rust opens every descriptor close-on-exec, so that child only holds stdin, stdout and stderr.
 mod cron;
+mod jwt;
+mod mail;
+mod script;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_int};
+use std::ffi::{CStr, CString, OsStr, OsString, c_int};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -55,6 +57,15 @@ fn local_tm(t: i64) -> libc::tm {
     }
 }
 
+/// The current local time formatted with strftime (for script plugins: local_time).
+fn local_time_fmt(format: &str) -> String {
+    let (tm, Ok(f)) = (local_tm(now()), CString::new(format)) else { return String::new() };
+    let mut buf = [0u8; 256];
+    // SAFETY: strftime writes at most buf.len() bytes and returns how many.
+    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &tm) };
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
 fn access(path: &str, mode: c_int) -> bool {
     CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), mode) } == 0)
 }
@@ -82,74 +93,57 @@ fn fn_ok(s: &str) -> bool {
     (1..=40).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// Path of the plugin called name in the first directory that has it.
+/// Path of the script <name>.rhai in the first plugins directory that has it.
 fn plugin_find(name: &str) -> Option<String> {
     if !ident_ok(name) {
         return None;
     }
-    plugin_dirs().split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}/{name}.so")).find(|p| access(p, libc::R_OK))
+    plugin_dirs().split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}/{name}.rhai")).find(|p| access(p, libc::R_OK))
 }
 
-/// Why a "@name[:job]" task command cannot work, or None. The function itself is only checked when it runs.
-fn plugin_spec_error(cmd: &str) -> Option<&'static str> {
+/// Why a "@name[:job]" task command cannot work, or None.
+fn plugin_spec_error(cmd: &str) -> Option<String> {
     let spec = cmd[1..].split([' ', '\t']).next().unwrap_or("");
     if spec.len() >= 96 {
-        return Some("plugin name too long");
+        return Some("plugin name too long".into());
     }
     let (name, func) = spec.split_once(':').unwrap_or((spec, "main"));
     if !fn_ok(func) {
-        return Some("function names use A-Z a-z 0-9 _ (1 to 40 characters)");
+        return Some("function names use A-Z a-z 0-9 _ (1 to 40 characters)".into());
     }
-    plugin_find(name).is_none().then_some("no such plugin in the plugins directories")
-}
-
-/// Child side: tell the parent, on fd 3, which files this process mapped (the plugin and every library it pulled in),
-/// so the parent can drop them from the page cache once we have exited (evict_cached).
-extern "C" fn list_mapped_files() {
-    let (Ok(maps), mut out) = (fs::read_to_string("/proc/self/maps"), unsafe { File::from_raw_fd(3) }) else { return };
-    let mut last = "";
-    for path in maps.lines().filter_map(|l| l.find('/').map(|i| &l[i..])) {
-        if !path.ends_with(" (deleted)") && path != last {
-            let _ = writeln!(out, "{path}");
-            last = path;
-        }
+    match plugin_find(name) {
+        None => Some("no such plugin in the plugins directories".into()),
+        Some(path) => script::check(&path, func),
     }
 }
 
-fn plugin_main(args: &[OsString], evict: bool) -> c_int {
+/// The script a "@name[:job] args" command runs: its path, the function and the arguments. None when it is not
+/// a plugin command or the plugin is gone.
+fn script_job(cmd: &str) -> Option<(String, String, Vec<String>)> {
+    let mut words = cmd.strip_prefix('@')?.split([' ', '\t']).filter(|t| !t.is_empty());
+    let spec = words.next()?;
+    let (name, func) = spec.split_once(':').unwrap_or((spec, "main"));
+    let path = plugin_find(name)?;
+    Some((path, func.to_string(), words.map(String::from).collect()))
+}
+
+/// `tinycron --plugin name[:fn] args`: runs a script from the terminal, for testing.
+fn plugin_main(args: &[OsString]) -> c_int {
     let spec = args[0].to_string_lossy();
     let (name, func) = spec.split_once(':').unwrap_or((&spec, "main"));
     if !fn_ok(func) {
         eprintln!("ERROR: bad function name in {spec} (use A-Z a-z 0-9 _)");
         return 127;
     }
-    let Some(so) = plugin_find(name) else {
+    let Some(path) = plugin_find(name) else {
         eprintln!("ERROR: plugin {name} not found in {}", plugin_dirs());
         return 127;
     };
-    let so = CString::new(so).unwrap_or_default();
-    // SAFETY: loading and calling the plugin is the point of this child process; the ABI is int tc_<job>(int, char **).
-    unsafe {
-        let h = libc::dlopen(so.as_ptr(), libc::RTLD_NOW);
-        if h.is_null() {
-            eprintln!("ERROR: cannot load plugin {name}: {}", CStr::from_ptr(libc::dlerror()).to_string_lossy());
-            return 127;
-        }
-        let sym = CString::new(format!("tc_{func}")).unwrap_or_default();
-        let f = libc::dlsym(h, sym.as_ptr());
-        if f.is_null() {
-            eprintln!("ERROR: plugin {name} has no function tc_{func}");
-            return 127;
-        }
-        if evict {
-            libc::atexit(list_mapped_files); // also runs when the plugin calls exit()
-        }
-        let f: extern "C" fn(c_int, *mut *mut c_char) -> c_int = std::mem::transmute(f);
-        let owned: Vec<CString> = args.iter().map(|a| CString::new(a.as_bytes()).unwrap_or_default()).collect();
-        let mut argv: Vec<*mut c_char> = owned.iter().map(|a| a.as_ptr() as *mut c_char).collect();
-        argv.push(std::ptr::null_mut());
-        f(owned.len() as c_int, argv.as_mut_ptr())
-    }
+    let out = script::Output::default();
+    let rest = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let (code, _) = script::run(&path, func, rest, Instant::now() + Duration::from_secs(86400), &out, usize::MAX);
+    let _ = std::io::stdout().write_all(&out.lock().unwrap_or_else(|e| e.into_inner()));
+    code
 }
 
 // ---- database: one connection per thread ----
@@ -199,56 +193,14 @@ fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// Parent side: drop the files a finished plugin run listed from the page cache. Pages that are still mapped, like
-/// the ones this server uses, are skipped by the kernel, so only the plugin's libraries go.
-fn evict_cached(fd: OwnedFd) {
-    unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }; // a plugin that forked could still hold the write end
-    let mut list = Vec::new();
-    let _ = File::from(fd).take(32767).read_to_end(&mut list);
-    for path in String::from_utf8_lossy(&list).lines() {
-        let Ok(f) = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) else { continue };
-        if f.metadata().is_ok_and(|m| m.is_file()) {
-            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        }
-    }
-}
-
-/// Starts the job's child and collects its output until it exits or times out. Returns the exit code.
+/// Runs a shell command in a child and collects its output until it exits or times out. Returns the exit code.
 fn run_child(j: &Job, t0: Instant, out: &mut Vec<u8>, timed_out: &mut bool) -> std::io::Result<i32> {
     let (r, w) = pipe()?;
-    let mut ev = None;
-    let mut cmd = match j.command.strip_prefix('@') {
-        Some(spec) => {
-            let mut c = Command::new("/proc/self/exe");
-            c.arg0("tinycron");
-            if let Ok((er, ew)) = pipe() {
-                let fd = ew.as_raw_fd();
-                // fd 3 is the list of mapped files for evict_cached(); without the pipe the plugin just runs.
-                // SAFETY: only async-signal-safe calls between fork and exec.
-                unsafe {
-                    c.pre_exec(move || {
-                        let rc = if fd == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(fd, 3) };
-                        if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
-                    })
-                };
-                c.arg("--plugin-evict");
-                ev = Some((er, ew));
-            } else {
-                c.arg("--plugin");
-            }
-            c.args(spec.split([' ', '\t']).filter(|t| !t.is_empty()).take(17));
-            c
-        }
-        None => {
-            let mut c = Command::new("/bin/sh");
-            c.arg0("sh").arg("-c").arg(&j.command);
-            c
-        }
-    };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg0("sh").arg("-c").arg(&j.command);
     cmd.stdin(Stdio::null()).stdout(Stdio::from(w.try_clone()?)).stderr(Stdio::from(w)).process_group(0);
     let mut child = cmd.spawn()?;
     drop(cmd); // closes our copies of the write ends, so the pipe reaches EOF when the job exits
-    let ev = ev.map(|(er, _ew)| er);
 
     let mut f = File::from(r);
     let deadline = t0 + Duration::from_secs(j.timeout_s as u64);
@@ -273,19 +225,27 @@ fn run_child(j: &Job, t0: Instant, out: &mut Vec<u8>, timed_out: &mut bool) -> s
     }
     drop(f);
     let st = child.wait()?;
-    if let Some(er) = ev {
-        evict_cached(er);
-    }
     Ok(st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)))
 }
 
 fn job_main(j: Job) {
     let t0 = Instant::now();
     let (mut out, mut timed_out) = (Vec::new(), false);
-    let code = run_child(&j, t0, &mut out, &mut timed_out).unwrap_or_else(|e| {
-        eprintln!("run {}: cannot start: {e}", j.run_id);
-        -1
-    });
+    let code = if let Some((path, func, args)) = script_job(&j.command) {
+        let buf = script::Output::default();
+        let (code, t) = script::run(&path, &func, args, t0 + Duration::from_secs(j.timeout_s as u64), &buf, OUT_CAP);
+        timed_out = t;
+        out = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+        code
+    } else if j.command.starts_with('@') {
+        out = b"ERROR: plugin not found (removed since the task was saved?)\n".to_vec();
+        127
+    } else {
+        run_child(&j, t0, &mut out, &mut timed_out).unwrap_or_else(|e| {
+            eprintln!("run {}: cannot start: {e}", j.run_id);
+            -1
+        })
+    };
     let status = if timed_out { "timeout" } else if code == 0 { "ok" } else { "failed" };
     let ms = t0.elapsed().as_millis() as i64;
     let saved = db(|c| {
@@ -432,7 +392,7 @@ fn load_secrets() {
 // ---- HTTP API (form-encoded in, JSON out) ----
 
 /// An API error: the status and {"error": msg}, which the UI shows as is.
-struct ApiError(StatusCode, &'static str);
+struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
@@ -443,19 +403,19 @@ impl IntoResponse for ApiError {
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
         eprintln!("sql: {e}");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "database error".into())
     }
 }
 
 type ApiResult<T = Json<Value>> = Result<T, ApiError>;
 
-fn bad(msg: &'static str) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, msg)
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
 }
 
 /// A positive id from the path, parsed by hand so a bad one gets the usual JSON error and not axum's plain text.
 fn parse_id(s: &str, msg: &'static str) -> Result<i64, ApiError> {
-    s.parse::<i64>().ok().filter(|id| *id > 0).ok_or(bad(msg))
+    s.parse::<i64>().ok().filter(|id| *id > 0).ok_or_else(|| bad(msg))
 }
 
 #[derive(Serialize)]
@@ -552,7 +512,7 @@ fn save_task(id: i64, f: TaskForm) -> ApiResult {
         Ok(if n == 0 { 0 } else { id })
     })?;
     if id == 0 {
-        return Err(ApiError(StatusCode::NOT_FOUND, "no such task"));
+        return Err(ApiError(StatusCode::NOT_FOUND, "no such task".into()));
     }
     Ok(Json(json!({ "id": id })))
 }
@@ -576,7 +536,7 @@ async fn delete_task(Path(id): Path<String>) -> ApiResult {
 
 async fn run_task(Path(id): Path<String>) -> ApiResult {
     match queue_run(parse_id(&id, "bad task id")?)? {
-        -1 => Err(ApiError(StatusCode::NOT_FOUND, "no such task")),
+        -1 => Err(ApiError(StatusCode::NOT_FOUND, "no such task".into())),
         0 => Err(bad("task is already queued or running")),
         run => Ok(Json(json!({ "run_id": run }))),
     }
@@ -617,7 +577,7 @@ async fn get_run(Path(id): Path<String>) -> ApiResult<Json<Run>> {
         })
         .optional()
     })?;
-    run.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such run"))
+    run.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such run".into()))
 }
 
 /// Uploads go to the last directory of TINYCRON_PLUGINS: in the image that is /plugins (a volume), while the
@@ -626,13 +586,16 @@ fn last_plugin_dir() -> Option<&'static str> {
     plugin_dirs().rsplit(':').next().filter(|d| !d.is_empty())
 }
 
-/// Sorted plugin names (file names minus ".so") in dir.
-fn so_names(dir: &str) -> Vec<String> {
+/// Sorted plugin names (file names minus ".rhai" or ".so") in dir.
+fn plugin_names(dir: &str) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".so").filter(|b| ident_ok(b)).map(String::from))
+        .filter_map(|e| {
+            let f = e.file_name().to_str()?.to_string();
+            f.strip_suffix(".rhai").filter(|b| ident_ok(b)).map(String::from)
+        })
         .collect();
     names.sort();
     names
@@ -642,22 +605,11 @@ async fn plugins() -> Json<Value> {
     let mut available = Vec::new();
     for d in plugin_dirs().split(':').filter(|d| !d.is_empty()) {
         // listed once, from the first directory that has it (the one a run would load)
-        available.extend(so_names(d).into_iter().filter(|n| plugin_find(n).is_some_and(|hit| hit == format!("{d}/{n}.so"))));
+        available.extend(plugin_names(d).into_iter().filter(|n| plugin_find(n).is_some_and(|hit| hit == format!("{d}/{n}.rhai"))));
     }
     // Uploaded plugins live in the last directory: those can be removed, and it decides whether uploading works.
     let up = last_plugin_dir().filter(|d| access(d, libc::W_OK | libc::X_OK));
-    Json(json!({ "available": available, "removable": up.map(so_names).unwrap_or_default(), "upload": up.is_some() }))
-}
-
-/// A 64-bit little-endian ELF shared object built for this CPU: enough to refuse text files and other junk. The real
-/// test, loading it, only happens in the child that runs a task (the server never dlopen()s).
-fn elf_shared_object_ok(b: &[u8]) -> bool {
-    const MACHINE: u16 = if cfg!(target_arch = "x86_64") { 62 } else if cfg!(target_arch = "aarch64") { 183 } else { 0 };
-    if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 || b[5] != 1 {
-        return false;
-    }
-    let (kind, machine) = (u16::from_le_bytes([b[16], b[17]]), u16::from_le_bytes([b[18], b[19]]));
-    kind == 3 && (MACHINE == 0 || machine == MACHINE)
+    Json(json!({ "available": available, "removable": up.map(plugin_names).unwrap_or_default(), "upload": up.is_some() }))
 }
 
 async fn upload_plugin(Path(name): Path<String>, body: Bytes) -> ApiResult {
@@ -665,32 +617,30 @@ async fn upload_plugin(Path(name): Path<String>, body: Bytes) -> ApiResult {
         return Err(bad("plugin names use A-Z a-z 0-9 _ - (1 to 40 characters)"));
     }
     if body.is_empty() {
-        return Err(bad("send the .so file as the request body"));
+        return Err(bad("send the .rhai file as the request body"));
     }
     if body.len() > UPLOAD_MAX {
-        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "the plugin is larger than 4 MB"));
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "the plugin is larger than 4 MB".into()));
     }
-    if !elf_shared_object_ok(&body) {
-        return Err(bad("not a 64-bit ELF shared object (.so) for this machine"));
-    }
+    let src = std::str::from_utf8(&body).map_err(|_| bad("not a Rhai script (the file is not UTF-8 text)"))?;
+    script::compile(src).map_err(|e| bad(format!("not a usable Rhai script: {e}")))?;
     let Some(dir) = last_plugin_dir().filter(|d| access(d, libc::W_OK | libc::X_OK)) else {
-        return Err(ApiError(StatusCode::FORBIDDEN, "no writable plugins directory (the last entry of TINYCRON_PLUGINS)"));
+        return Err(ApiError(StatusCode::FORBIDDEN, "no writable plugins directory (the last entry of TINYCRON_PLUGINS)".into()));
     };
-    let dst = format!("{dir}/{name}.so");
+    let dst = format!("{dir}/{name}.rhai");
     if plugin_find(&name).is_some_and(|other| other != dst) {
         return Err(bad("a plugin with that name ships with tinycron and cannot be replaced"));
     }
-    // Written beside the target and renamed, so a task never loads a half-written file, and a run that has the old
-    // file mapped keeps its own copy.
+    // Written beside the target and renamed, so a run never reads a half-written file.
     let tmp = format!("{dir}/.upload-{}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
     let written = OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
         f.write_all(&body)?;
-        f.set_permissions(fs::Permissions::from_mode(0o755))?;
+        f.set_permissions(fs::Permissions::from_mode(0o644))?;
         f.sync_all()
     });
     if written.and_then(|_| fs::rename(&tmp, &dst)).is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot write the plugin file"));
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "cannot write the plugin file".into()));
     }
     Ok(Json(json!({ "ok": true, "name": name, "size": body.len() })))
 }
@@ -699,11 +649,11 @@ async fn delete_plugin(Path(name): Path<String>) -> ApiResult {
     if !ident_ok(&name) {
         return Err(bad("bad plugin name"));
     }
-    let Some(dir) = last_plugin_dir() else { return Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin")) };
-    match fs::remove_file(format!("{dir}/{name}.so")) {
+    let Some(dir) = last_plugin_dir() else { return Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin".into())) };
+    match fs::remove_file(format!("{dir}/{name}.rhai")) {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin, or not removable")),
-        Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "not an uploaded plugin, or not removable")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin".into())),
+        Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "not removable".into())),
     }
 }
 
@@ -721,7 +671,7 @@ async fn require_header(rq: axum::extract::Request, next: Next) -> axum::respons
     if rq.headers().get("x-requested-with").is_some_and(|v| v == "tinycron") {
         next.run(rq).await
     } else {
-        ApiError(StatusCode::UNAUTHORIZED, "missing X-Requested-With header").into_response()
+        ApiError(StatusCode::UNAUTHORIZED, "missing X-Requested-With header".into()).into_response()
     }
 }
 
@@ -737,7 +687,7 @@ fn app() -> Router {
         .route("/plugins/{name}", post(upload_plugin))
         .route("/plugins/{name}/delete", post(delete_plugin))
         .route("/info", get(info))
-        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "unknown endpoint") })
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "unknown endpoint".into()) })
         .layer(middleware::from_fn(require_header))
         // one byte over the cap, so upload_plugin can tell "too large" apart (axum would answer 413 in plain text)
         .layer(DefaultBodyLimit::max(UPLOAD_MAX + 1));
@@ -751,9 +701,8 @@ extern "C" fn on_sigterm(_: c_int) {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
-    if args.len() >= 3 && (args[1] == "--plugin" || args[1] == "--plugin-evict") {
-        // child of a "@name" task; exit() runs the atexit list and flushes the plugin's stdio
-        std::process::exit(plugin_main(&args[2..], args[1] == "--plugin-evict"));
+    if args.len() >= 3 && args[1] == "--plugin" {
+        std::process::exit(plugin_main(&args[2..]));
     }
     plugin_dirs();
     load_secrets();

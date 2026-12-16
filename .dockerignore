@@ -7,3 +7,4 @@ target
 secrets
 docker-compose.override.yml
 docs
+local-plugins

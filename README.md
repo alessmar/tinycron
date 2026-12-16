@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/alessmar/tinycron/actions/workflows/ci.yml/badge.svg)](https://github.com/alessmar/tinycron/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/alessmar/tinycron)](LICENSE)
-![Docker image](https://img.shields.io/badge/docker%20image-~27%20MB-2496ED?logo=docker&logoColor=white)
-![RAM](https://img.shields.io/badge/RAM-~5%20MB%20idle-success)
+![Docker image](https://img.shields.io/badge/docker%20image-~18%20MB-2496ED?logo=docker&logoColor=white)
+![RAM](https://img.shields.io/badge/RAM-~7%20MB%20idle-success)
 
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
-every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, C plugins. About 5 MB RSS at idle.
+every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, [Rhai](https://rhai.rs) script plugins. About 7 MB RSS at idle.
 
 ![tinycron: a scheduled task with its run history, output and the command each run executed](docs/screenshot.png)
 
@@ -16,8 +16,8 @@ every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, C plugins. A
 
 - Web UI to create, edit, pause, run and delete tasks, with a cron schedule, a timeout and a "next run" preview.
 - Every run keeps its output, exit code, duration and the exact command it executed.
-- Tasks are shell commands, or C plugins loaded on demand. Plugins can be uploaded from the UI.
-- One static-ish binary, SQLite storage, about 5 MB of RSS at idle and a Docker image of about 27 MB.
+- Tasks are shell commands, or plugin functions written as [Rhai](https://rhai.rs) scripts. Plugins can be uploaded from the UI.
+- One binary, SQLite storage, about 7 MB of RSS at idle and a Docker image of about 18 MB.
 
 ## Run
 
@@ -46,30 +46,28 @@ header, which stops a web page open in a browser on the same network from postin
 
 ## The image
 
-About 27 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
+About 18 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
 base only provides the CA bundle, time zone data, `/etc/passwd` with `nobody` (uid 65534) and `nsswitch.conf`. On top
-of it the `Dockerfile` copies glibc 2.36 and exactly the shared libraries that `tinycron` and the shipped plugins link
-to (an `ldd` loop in the `rootfs` stage), taken from the same Debian bookworm they are built on, plus a static busybox.
+of it the `Dockerfile` copies glibc 2.36 and the few shared libraries `tinycron` links to (an `ldd` loop in the
+`rootfs` stage), taken from the same Debian bookworm it is built on, plus a static busybox. SQLite and TLS (rustls)
+are compiled into the binary.
 There is no package manager and no other userland. It runs as `nobody`.
 
 - **Shell and tools:** `/bin/sh` is busybox `ash`, with 269 busybox applets (`awk`, `sed`, `grep`, `find`, `xargs`,
   `tar`, `gzip`, `xz`, `unzip`, `nc`, `ps`, `timeout`, `df`, `date` and so on; `busybox --list` shows all of them).
   Scripts that need `bash`, `perl`, `curl`, `jq` or `pkill`, or GNU-only options such as `grep -P` or `find -printf`,
-  will not run as they are. Use a plugin, or add the tool: install its Debian package in the `rootfs` stage, copy the
+  will not run as they are. Use a script plugin, or add the tool: install its Debian package in the `rootfs` stage, copy the
   binary, and add it to the `ldd` loop (bash, curl, jq and pkill add about 6 MB together, perl about 9 MB).
 - **`wget` does not verify TLS certificates** (busybox says so on every call). Do not send credentials with it. A
-  plugin (libcurl with the CA bundle) does verify.
-- **Plugin libraries:** a plugin can only link libraries that are in the image: glibc, libm, libcurl and its
-  dependencies, OpenSSL, SQLite, zlib, brotli and libdeflate. To add another one, install its package in the `rootfs`
-  stage; the same `ldd` loop copies what the binaries need.
+  script plugin's `http_get` does verify.
 - **Pinned bases:** every image used by the build is pinned by its sha256 digest (the tag is kept for readability):
   `rust:1-slim-bookworm` (the build stage), `debian:bookworm-slim` (the stage that collects the libraries) and
   `gcr.io/distroless/static-debian12` (the final image) in the `Dockerfile`, and the BuildKit image that the CI's
   buildx runs in `.github/workflows/ci.yml`. Dependabot (`.github/dependabot.yml`) opens a weekly pull request when a
   digest moves, and the CI has to pass before it is merged. To update by hand:
-  `docker buildx imagetools inspect debian:bookworm-slim` (or `rust:1-slim-bookworm`) prints the new `Digest:` to paste in. The apt packages the
-  `rootfs` stage installs (SQLite, libcurl and friends) are the part that is not pinned: they come from the pinned
-  Debian image's repositories at build time, so rebuilding picks up Debian security updates.
+  `docker buildx imagetools inspect debian:bookworm-slim` (or `rust:1-slim-bookworm`) prints the new `Digest:` to paste in. The apt package the
+  `rootfs` stage installs (busybox) is the part that is not pinned: it comes from the pinned Debian image's
+  repositories at build time, so rebuilding picks up Debian security updates.
 - **Other bases:** distroless `base-debian12` plus the missing libraries came to about 37 MB, so `static` with only
   the needed glibc pieces is the smaller choice.
 
@@ -119,126 +117,94 @@ control, so only keep secrets here that everyone who can reach the page may use.
 Behaviour worth knowing:
 - Cron uses the server's local time zone (`TZ`), 5 fields, `*`, lists, ranges and `/step`. When both day-of-month and day-of-week are set, either may match.
 - Commands run with `/bin/sh -c`, which in the image is busybox `ash` (see "The image" below). A task never overlaps itself. On timeout the whole process group gets SIGKILL.
-- Runs are started by a runner thread. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it at once, each run in its own child process. Every descriptor the server opens (sockets, the database) is close-on-exec, so a child holds none of them. A panic anywhere stops the whole process, so Docker restarts it rather than leaving a server whose runner is gone.
+- Runs are started by a runner thread. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it at once: a script plugin on its own thread, a shell command in its own child process. Every descriptor the server opens (sockets, the database) is close-on-exec, so a child holds none of them. A panic anywhere stops the whole process, so Docker restarts it rather than leaving a server whose runner is gone.
 - Each run keeps its first 64 KB of output. The last 100 runs per task are kept. Runs left "running" by a crash become "aborted" at startup.
-- After a plugin run, the server asks the kernel to drop the plugin's libraries from the page cache. Without that, the first run of a plugin that uses libcurl and OpenSSL makes `docker stats` jump by about 15 MB of cached files that the container is billed for, and the cache is only released under memory pressure. The cost is re-reading those files from disk on each plugin run.
 - Memory stays flat as runs accumulate. SQLite is configured to checkpoint every 64 pages and to truncate the write-ahead log to 256 KB (its default is a 4 MB log that the kernel keeps cached, which looks like memory growing with every run in `docker stats`). What remains is the data itself: up to 100 runs of 64 KB per task in the database file.
 
 ## Plugins
 
-A plugin is a `.so` file that exports C functions named `tc_<job>` with the signature
-`int tc_<job>(int argc, char **argv)`. A task whose command starts with `@` runs one of them:
+A plugin is a [Rhai](https://rhai.rs) script, `<name>.rhai`: a file of functions that tasks call by name. A task
+whose command starts with `@` runs one function:
 
 | Task command | Runs |
 |---|---|
-| `@backup` | `tc_main` from `backup.so` |
-| `@backup:db` | `tc_db` from `backup.so` |
-| `@backup:files /srv /home` | `tc_files` from `backup.so`, with `/srv` and `/home` as arguments |
+| `@backup` | `main` from `backup.rhai` |
+| `@backup:db` | `db` from `backup.rhai` |
+| `@backup:files /srv /home` | `files`, with `/srv` and `/home` as arguments |
 
 So one file can hold several jobs. The server only lists the files, so a new one shows up as a chip in the task
-dialog without a restart. There is nothing to register. Saving a task checks that the file exists and that the
-function name is well formed; whether the function exists is checked when the task runs, and a missing one fails the
-run with `plugin backup has no function tc_db`.
+dialog without a restart. There is nothing to register. Saving a task compiles the script and checks that the
+function exists.
 
-Each run re-executes `tinycron` in a fresh process that loads the plugin. A crash or hang only fails that run, the
-task timeout still applies, and the server never loads libcurl or OpenSSL (about 5 MB of RSS saved). Plugins are
-native code with the server's privileges, so only install files you trust. That is no different from a task running
-`sh -c`: anyone who can create tasks can already run any command.
+A script can only do what the functions below allow: it has no file, process or socket access of its own. Its HTTP
+calls and email still go out with the server's network access and see its secrets through `env`, so only install
+scripts you trust.
 
-Shipped plugin (it exports `tc_main`):
-- `public_ip`: prints this host's public IP address, as reported by ifconfig.co.
-
-Every `plugins/*.c` is built into `plugins/<name>.so` by CMake, so a source file dropped into `plugins/` is picked up
-without editing any build file.
+Shipped plugin:
+- `public_ip` (`main`): prints this host's public IP address, as reported by ifconfig.co.
 
 ### Write a plugin
 
-    #include <stdio.h>
-
-    int tc_main(int argc, char **argv)            /* @hello */
-    {
-        printf("hello, %s\n", argc > 1 ? argv[1] : "world");
-        return 0;
+    // hello.rhai
+    fn main(args) {                       // @hello Alice
+        print("hello, " + (if args.is_empty() { "world" } else { args[0] }));
     }
 
-    int tc_fail(int argc, char **argv)            /* @hello:fail */
-    {
-        (void)argc, (void)argv;
-        fprintf(stderr, "failing on request\n");
-        return 3;
+    fn ip() {                             // @hello:ip
+        let r = http_get("https://ifconfig.co/ip");
+        if r.status != 200 { throw "ifconfig.co answered HTTP " + r.status; }
+        print(r.body);
     }
 
-What a plugin can rely on:
-- `argv[0]` is the spec written in the task (`hello`, `hello:fail`). `argv[1...]` are the words after it, split on
-  spaces and tabs. There is no shell, so no quoting, globbing or `$VAR`.
-- Standard output and standard error go to the same run log (the first 64 KB is kept). Both are block-buffered
-  there, so lines can appear out of order and a crash loses unflushed text: call `fflush(stdout)` where order matters.
-  The log is stored in the database and shown in the UI, so do not print secrets.
-- The return value is the exit code: `0` is a success, anything else marks the run failed. A crash shows as
-  `128 + signal`. When the task timeout expires the process group gets SIGKILL.
-- stdin is `/dev/null`. The environment, working directory and user are the server's (in the image: the container
-  environment, `/` and `nobody`). Calling `exit()` or leaking memory only affects that one run.
-- The file is `<name>.so` with `name` made of `A-Z a-z 0-9 _ -` (1 to 40 characters). Function names are
-  `tc_` plus `A-Z a-z 0-9 _` (1 to 40 characters). Only the functions you mean to run need to be exported.
-- A plugin only needs libc plus whatever it links itself, from the libraries listed below. For anything else see
-  "The image".
+A script runs inside the server, on the run's own thread: there is nothing to compile, and it costs no extra process.
+Rhai is memory safe, so a script cannot crash the server, and the task timeout stops it between two operations.
 
-### Libraries available to plugins
+- A function takes no parameter or one, `args`: the words after the plugin name, as an array of strings. There is no
+  shell, so no quoting, globbing or `$VAR`.
+- The return value is the exit code: nothing or `true` is a success (0), `false` is 1, an integer is itself.
+  `throw "message"` fails the run and puts the message in its log. A run stopped by its timeout gets 137.
+- `print` (and `debug`) write a line to the run log (the first 64 KB is kept). Do not print secrets.
+- Strings, arrays and maps are capped at 8 MB and a million items, so a runaway script fails instead of eating memory.
 
-These are the shared libraries in the image (Debian 12 bookworm builds, glibc 2.36). A plugin can link any of them.
+Functions tinycron adds to Rhai:
 
-| Library | Files | Use |
-|---|---|---|
-| glibc | `libc.so.6`, `libm.so.6`, `libresolv.so.2`, `libnss_dns.so.2`, `libnss_files.so.2`, `libgcc_s.so.1` | C runtime, math, DNS and hosts lookups |
-| libcurl | `libcurl.so.4` | HTTP and HTTPS client, verifies certificates with the CA bundle |
-| OpenSSL 3 | `libssl.so.3`, `libcrypto.so.3` | TLS, hashes, signatures, JWT |
-| SQLite | `libsqlite3.so.0` | embedded database |
-| zlib, brotli, libdeflate | `libz.so.1`, `libbrotlicommon.so.1`, `libbrotlidec.so.1`, `libbrotlienc.so.1`, `libdeflate.so.0` | compression |
+| Function | Returns |
+|---|---|
+| `env(name)` | the environment variable (Docker secrets included, see "Secrets"), or `()` if unset |
+| `http_get(url)`, `http_get(url, headers)` | `#{ status, body }`; any status is returned, the script decides what is an error |
+| `http_post(url, body)`, `http_post(url, body, headers)` | the same, for a POST with a string body; headers is a map such as `#{ "Content-Type": "application/json" }` |
+| `parse_json(text)`, `to_json(value)` | a Rhai value from JSON text, and JSON text from a value |
+| `jwt_sign(header, claims, key)` | a signed JWT: ES256 with an ECDSA P-256 key, EdDSA with an Ed25519 key (PEM, or base64 of the 32 or 64 key bytes); `alg` is set from the key |
+| `html_select(html, css)` | every element matching a CSS selector, in document order, as `#{ tag, text, lines, html, attrs }`: `text` has its white space collapsed, `lines` is its text split at line breaks, `html` is the inner HTML (select inside it again) and `attrs` its attributes |
+| `url_join(base, href)` | `href` resolved against `base`, as a browser does for a link |
+| `smtp_send(#{ host, port, user, password, from, to, subject, text, html })` | the number of recipients; STARTTLS is required, `port` defaults to 587 and `user` to the address in `from`, `to` is a string (commas allowed) or an array, and `text`, `html` or both make the body |
+| `random_hex(n)` | `n` random bytes as hex, for nonces |
+| `unix_time()` | seconds since 1970 |
+| `local_time(format)` | the current time in the server's zone (`TZ`), formatted with `strftime` codes such as `"%d/%m/%Y %H:%M"` |
 
-libcurl also pulls in its own dependencies, which are in the image too and are not meant to be linked directly:
-zstd, GnuTLS, nettle, hogweed, gmp, p11-kit, libtasn1, libidn2, libunistring, libffi, nghttp2, libssh2, libpsl, librtmp,
-OpenLDAP (`libldap`, `liblber`), Kerberos (`libgssapi_krb5`, `libkrb5`, `libk5crypto`, `libkrb5support`,
-`libcom_err`, `libkeyutils`) and `libsasl2`.
-
-The build stage has the matching development headers for libcurl, OpenSSL, SQLite, zlib, brotli and libdeflate, so a
-plugin placed in `plugins/` compiles in the image build. To build one elsewhere, use the same Debian release or link
-statically.
-
-Compile it for the machine that will run it:
-
-    # native (to test on this host)
-    gcc -shared -fPIC -o hello.so hello.c
-
-    # for the container: use the image's own toolchain so glibc and libcurl match
-    docker build --target build -t tinycron-build .
-    docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/work tinycron-build \
-      gcc -shared -fPIC -o /work/hello.so /work/hello.c        # add -lcurl, -lssl... as needed
-
-To ship a plugin with the repo instead, put the source in `plugins/`. The build places the result in the `plugins/`
-directory of the build tree, which the image copies.
+HTTP calls and email verify TLS certificates and give up when the task's timeout is reached.
 
 ### Upload a plugin
 
-Open **Plugins** in the header, choose the `.so` file, check the name that is suggested from the file name, and press
+Open **Plugins** in the header, choose the `.rhai` file, check the name that is suggested from the file name, and press
 Upload. The plugin shows up in the list as "uploaded" (with a remove button) and as a chip in the task dialog, ready to
 use as `@name`. The same from a shell:
 
-    curl -X POST -H 'X-Requested-With: tinycron' --data-binary @hello.so http://127.0.0.1:7172/api/plugins/hello
+    curl -X POST -H 'X-Requested-With: tinycron' --data-binary @hello.rhai http://127.0.0.1:7172/api/plugins/hello
     curl -X POST -H 'X-Requested-With: tinycron' -d '' http://127.0.0.1:7172/api/plugins/hello/delete
 
-Rules: the body must be a 64-bit ELF shared object for the machine the server runs on and at most 4 MB, and the name
-uses `A-Z a-z 0-9 _ -` (1 to 40 characters). The file is written next to its destination and renamed into place, so a
-run never loads a half-written plugin, and uploading the same name again replaces it. It goes to the last directory of
+Rules: the body must be a Rhai script that compiles and defines at least one function, at most 4 MB, and the name
+uses `A-Z a-z 0-9 _ -` (1 to 40 characters). The file is written next to its destination and renamed into place, so
+a run never reads a half-written plugin, and uploading the same name again replaces it. It goes to the last directory of
 `TINYCRON_PLUGINS` (`/plugins` in the image, the volume), so it survives restarts and image updates. A plugin that
-ships with tinycron cannot be replaced or removed this way. The server never loads the file itself, so a broken
-plugin only shows up when a task runs it (`cannot load plugin ...` in that run's log).
+ships with tinycron cannot be replaced or removed this way.
 
-Uploading code is not a new kind of access: a task already runs any shell command with the same privileges. But it is
-code from whoever can reach the page, so the same advice applies: bind the port to a network you trust.
+Anyone who can reach the page can upload a script, and create a task that runs any shell command, so bind the port to
+a network you trust.
 
 ### Where to put it
 
-| Setup | Put the `.so` in |
+| Setup | Put the `.rhai` in |
 |---|---|
 | Any setup | upload it in the UI (**Plugins**) or with the API call above |
 | Docker, named volume | the `/plugins` directory, backed by the `tinycron-plugins` volume |
@@ -247,8 +213,8 @@ code from whoever can reach the page, so the same advice applies: bind the port 
 
 With the named volume (the `docker run` command above already creates and mounts it):
 
-    docker cp hello.so tinycron:/plugins/hello.so     # nothing to restart: it appears in the task dialog
-    docker exec tinycron rm /plugins/hello.so         # remove it again
+    docker cp hello.rhai tinycron:/plugins/hello.rhai     # nothing to restart: it appears in the task dialog
+    docker exec tinycron rm /plugins/hello.rhai           # remove it again
 
 The volume survives `docker rm` and image rebuilds, so plugins you add stay installed. Tasks are stored in the
 database (`tinycron-data`), not in the volume, so they keep pointing at a plugin by name. The server looks in each `TINYCRON_PLUGINS` directory in order, and the
@@ -257,11 +223,11 @@ a shipped plugin such as `public_ip` by accident.
 
 ### Test it locally
 
-1. Run it the way a task would, with no server and no database. `tinycron --plugin` is the entry point the server
-   re-executes for every run, and the arguments are the task command without the `@`:
+1. Run it the way a task would, with no server and no database. The arguments of `tinycron --plugin` are the task
+   command without the `@`:
 
        TINYCRON_PLUGINS="$PWD" ./target/release/tinycron --plugin hello Alice
-       TINYCRON_PLUGINS="$PWD" ./target/release/tinycron --plugin hello:fail; echo $?     # the exit code the run would get
+       TINYCRON_PLUGINS="$PWD" ./target/release/tinycron --plugin hello:ip; echo $?     # the exit code the run would get
 
    The same works in the image: `docker exec tinycron tinycron --plugin hello Alice`.
 
@@ -276,27 +242,19 @@ a shipped plugin such as `public_ip` by accident.
 
    Or open the UI on that address and create the task there.
 
-3. If a run fails with `cannot load plugin`, the message carries the reason from the dynamic loader. Check that the
-   functions are exported with `nm -D hello.so | grep ' T tc_'`, and the libraries with `ldd hello.so`. An
-   `undefined symbol` or a missing `GLIBC_2.xx` usually means the plugin was built on a different system than the
-   one it runs on: rebuild it with the `docker run` command above. `has no function tc_x` means the name after the
-   colon does not match an exported `tc_x`.
-
 ## Build and test without Docker
 
-The server needs a Rust toolchain (cargo); SQLite is compiled in. The plugins need a C compiler, CMake and the
-libcurl and OpenSSL headers, and land in `build/plugins/`:
+It needs a Rust toolchain (cargo) and a C compiler; SQLite and TLS are compiled in.
 
-    cargo test --release && cargo build --release                        # target/release/tinycron
-    cmake -S . -B build && cmake --build build && ctest --test-dir build  # plugins and their tests
+    cargo test --release && cargo build --release      # target/release/tinycron
 
-Point the server at the built plugins with `TINYCRON_PLUGINS="$PWD/build/plugins"`.
+Point the server at the shipped scripts with `TINYCRON_PLUGINS="$PWD/plugins"`.
 
 ## Tests
 
-The Docker build compiles the code and runs the unit tests: `cargo test` (the cron matcher) and `ctest` (the plugin
-tests, and any test you add as `tests/test_*.c`). `tests/smoke.sh` then starts a built image and checks it end to end: the UI and the API, a task
-running, its output and exit code, the command recorded for every run, timeouts, input validation, concurrent runs
+The Docker build compiles the code and runs the unit tests with `cargo test`: the cron matcher, the script runner
+and its functions, JWT signing and building email. `tests/smoke.sh` then starts a built image and checks it end to end: the UI and the API, a task
+running, its output and exit code, script plugins and uploads, the command recorded for every run, timeouts, input validation, concurrent runs
 (none stuck, no errors) and a clean `docker stop`. It needs `docker`, `curl` and `jq` and no outbound network:
 
     docker build -t tinycron . && tests/smoke.sh tinycron
@@ -305,5 +263,5 @@ GitHub Actions (`.github/workflows/ci.yml`) does this on every push and pull req
 
 ## License
 
-GPL-2.0-or-later, see `LICENSE`. The Rust crates it builds on (axum, tokio, serde, rusqlite with SQLite) are under
-MIT, Apache-2.0 or public domain terms, which allow that.
+GPL-2.0-or-later, see `LICENSE`. The Rust crates it builds on (axum, tokio, serde, rusqlite with SQLite, Rhai, ureq, lettre, scraper) are under
+MIT, Apache-2.0, ISC or public domain terms, which allow that.
