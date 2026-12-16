@@ -1,4 +1,4 @@
-# Keeps the pinned base image digests (Dockerfile) and the GitHub Actions up to date with weekly pull requests.
+# Keeps the pinned base image digests (Dockerfile), the Rust crates and the GitHub Actions up to date with weekly pull requests.
 version: 2
 updates:
   - package-ecosystem: docker
@@ -6,6 +6,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly

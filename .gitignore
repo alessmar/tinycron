@@ -4,3 +4,4 @@ build/
 .env
 secrets/
 docker-compose.override.yml
+target/

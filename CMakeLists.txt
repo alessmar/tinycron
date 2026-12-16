@@ -1,12 +1,9 @@
 cmake_minimum_required(VERSION 3.10)
 project(tinycron C)
 
-# Point these at a built lwan source tree (the Dockerfile does this).
-set(LWAN_SRC "" CACHE PATH "lwan source directory")
-set(LWAN_BUILD "" CACHE PATH "lwan build directory")
+# The server is Rust (cargo, see Cargo.toml). CMake builds the C plugins in plugins/ and their tests.
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SQLITE REQUIRED sqlite3)
 pkg_check_modules(CURL REQUIRED libcurl)
 pkg_check_modules(SSL REQUIRED openssl)
 
@@ -14,24 +11,10 @@ set(CMAKE_C_STANDARD 11)
 add_compile_options(-Wall -Wextra -O2)
 
 enable_testing()
-add_executable(test_cron tests/test_cron.c src/cron.c)
-target_include_directories(test_cron PRIVATE src)
-add_test(NAME cron COMMAND test_cron)
 
-add_executable(tinycron src/main.c src/cron.c)
-target_include_directories(tinycron PRIVATE src)
-target_include_directories(tinycron PRIVATE ${LWAN_SRC}/src/lib ${LWAN_BUILD})
-target_compile_options(tinycron PRIVATE -include ${LWAN_BUILD}/lwan-build-config.h)
-# NDEBUG must match the lwan Release build
-target_compile_definitions(tinycron PRIVATE NDEBUG INDEX_HTML_PATH="${CMAKE_CURRENT_SOURCE_DIR}/web/index.html")
-target_link_libraries(tinycron
-    -Wl,--whole-archive ${LWAN_BUILD}/src/lib/liblwan.a -Wl,--no-whole-archive
-    ${SQLITE_LIBRARIES} -ldeflate -lbrotlienc -lbrotlidec -lbrotlicommon -lz -lm -lpthread -ldl)
-
-# Any other tests/test_*.c is built against plugins/ (a test may #include a plugin source to reach its static
+# Every tests/test_*.c is built against plugins/ (a test may #include a plugin source to reach its static
 # helpers) and run too.
 file(GLOB extra_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.c)
-list(REMOVE_ITEM extra_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cron.c)
 foreach(src ${extra_tests})
     get_filename_component(tname ${src} NAME_WE)
     add_executable(${tname} ${src})

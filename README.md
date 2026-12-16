@@ -6,7 +6,7 @@
 ![RAM](https://img.shields.io/badge/RAM-~5%20MB%20idle-success)
 
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
-every run. C, [lwan](https://lwan.ws), SQLite. About 5 MB RSS at idle.
+every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, C plugins. About 5 MB RSS at idle.
 
 ![tinycron: a scheduled task with its run history, output and the command each run executed](docs/screenshot.png)
 
@@ -63,11 +63,11 @@ There is no package manager and no other userland. It runs as `nobody`.
   dependencies, OpenSSL, SQLite, zlib, brotli and libdeflate. To add another one, install its package in the `rootfs`
   stage; the same `ldd` loop copies what the binaries need.
 - **Pinned bases:** every image used by the build is pinned by its sha256 digest (the tag is kept for readability):
-  `debian:bookworm-slim` (the build stage and the stage that collects the libraries) and
+  `rust:1-slim-bookworm` (the build stage), `debian:bookworm-slim` (the stage that collects the libraries) and
   `gcr.io/distroless/static-debian12` (the final image) in the `Dockerfile`, and the BuildKit image that the CI's
   buildx runs in `.github/workflows/ci.yml`. Dependabot (`.github/dependabot.yml`) opens a weekly pull request when a
   digest moves, and the CI has to pass before it is merged. To update by hand:
-  `docker buildx imagetools inspect debian:bookworm-slim` prints the new `Digest:` to paste in. The apt packages the
+  `docker buildx imagetools inspect debian:bookworm-slim` (or `rust:1-slim-bookworm`) prints the new `Digest:` to paste in. The apt packages the
   `rootfs` stage installs (SQLite, libcurl and friends) are the part that is not pinned: they come from the pinned
   Debian image's repositories at build time, so rebuilding picks up Debian security updates.
 - **Other bases:** distroless `base-debian12` plus the missing libraries came to about 37 MB, so `static` with only
@@ -119,7 +119,7 @@ control, so only keep secrets here that everyone who can reach the page may use.
 Behaviour worth knowing:
 - Cron uses the server's local time zone (`TZ`), 5 fields, `*`, lists, ranges and `/step`. When both day-of-month and day-of-week are set, either may match.
 - Commands run with `/bin/sh -c`, which in the image is busybox `ash` (see "The image" below). A task never overlaps itself. On timeout the whole process group gets SIGKILL.
-- Runs are started by a separate runner process, which `tinycron` forks at startup before the web server accepts any connection. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it within about 200 ms. The web process never forks, because forking from it corrupts its file descriptors under concurrent runs (lwan keeps client sockets in epoll, and a forked child holds copies of them until it execs). The runner dies with the web process, and the web process exits if the runner dies, so Docker restarts the pair.
+- Runs are started by a runner thread. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it at once, each run in its own child process. Every descriptor the server opens (sockets, the database) is close-on-exec, so a child holds none of them. A panic anywhere stops the whole process, so Docker restarts it rather than leaving a server whose runner is gone.
 - Each run keeps its first 64 KB of output. The last 100 runs per task are kept. Runs left "running" by a crash become "aborted" at startup.
 - After a plugin run, the server asks the kernel to drop the plugin's libraries from the page cache. Without that, the first run of a plugin that uses libcurl and OpenSSL makes `docker stats` jump by about 15 MB of cached files that the container is billed for, and the cache is only released under memory pressure. The cost is re-reading those files from disk on each plugin run.
 - Memory stays flat as runs accumulate. SQLite is configured to checkpoint every 64 pages and to truncate the write-ahead log to 256 KB (its default is a 4 MB log that the kernel keeps cached, which looks like memory growing with every run in `docker stats`). What remains is the data itself: up to 100 runs of 64 KB per task in the database file.
@@ -260,14 +260,14 @@ a shipped plugin such as `public_ip` by accident.
 1. Run it the way a task would, with no server and no database. `tinycron --plugin` is the entry point the server
    re-executes for every run, and the arguments are the task command without the `@`:
 
-       TINYCRON_PLUGINS="$PWD" ./build/tinycron --plugin hello Alice
-       TINYCRON_PLUGINS="$PWD" ./build/tinycron --plugin hello:fail; echo $?     # the exit code the run would get
+       TINYCRON_PLUGINS="$PWD" ./target/release/tinycron --plugin hello Alice
+       TINYCRON_PLUGINS="$PWD" ./target/release/tinycron --plugin hello:fail; echo $?     # the exit code the run would get
 
    The same works in the image: `docker exec tinycron tinycron --plugin hello Alice`.
 
 2. Run the whole path through a throwaway server:
 
-       TINYCRON_PLUGINS="$PWD" TINYCRON_DB=/tmp/try.db TINYCRON_LISTEN=127.0.0.1:18080 ./build/tinycron &
+       TINYCRON_PLUGINS="$PWD" TINYCRON_DB=/tmp/try.db TINYCRON_LISTEN=127.0.0.1:18080 ./target/release/tinycron &
        H='X-Requested-With: tinycron'; U=http://127.0.0.1:18080
        curl -s -H "$H" --data-urlencode 'name=try' -d 'cron=* * * * *&timeout_s=10' \
             --data-urlencode 'command=@hello Alice' $U/api/tasks                        # returns {"id":1}
@@ -282,25 +282,20 @@ a shipped plugin such as `public_ip` by accident.
    one it runs on: rebuild it with the `docker run` command above. `has no function tc_x` means the name after the
    colon does not match an exported `tc_x`.
 
-The image builds lwan with a one-line fix: lwan's `url_decode_full()` copies with `stpcpy()` over an overlapping
-buffer (undefined behaviour), which corrupted short form values such as `@myip`. The Dockerfile patches it and fails
-the build if the patch does not apply.
-
 ## Build and test without Docker
 
-Build lwan first with the same fix as the Dockerfile, otherwise form values can be corrupted:
+The server needs a Rust toolchain (cargo); SQLite is compiled in. The plugins need a C compiler, CMake and the
+libcurl and OpenSSL headers, and land in `build/plugins/`:
 
-    sed -i 's|outptr = stpcpy(outptr, inptr);|{ size_t tail = strlen(inptr); memmove(outptr, inptr, tail + 1); outptr += tail; }|' <lwan src>/src/lib/lwan-request.c
-    cmake -S <lwan src> -B <lwan build> -DCMAKE_BUILD_TYPE=Release && cmake --build <lwan build> --target lwan-static
+    cargo test --release && cargo build --release                        # target/release/tinycron
+    cmake -S . -B build && cmake --build build && ctest --test-dir build  # plugins and their tests
 
-Then build and test tinycron and its plugins (the plugins land in `build/plugins/`):
-
-    cmake -S . -B build -DLWAN_SRC=<lwan src> -DLWAN_BUILD=<lwan build> && cmake --build build && ctest --test-dir build
+Point the server at the built plugins with `TINYCRON_PLUGINS="$PWD/build/plugins"`.
 
 ## Tests
 
-The Docker build compiles the code and runs the unit tests (`ctest`): the cron matcher, and any test you add as
-`tests/test_*.c`. `tests/smoke.sh` then starts a built image and checks it end to end: the UI and the API, a task
+The Docker build compiles the code and runs the unit tests: `cargo test` (the cron matcher) and `ctest` (the plugin
+tests, and any test you add as `tests/test_*.c`). `tests/smoke.sh` then starts a built image and checks it end to end: the UI and the API, a task
 running, its output and exit code, the command recorded for every run, timeouts, input validation, concurrent runs
 (none stuck, no errors) and a clean `docker stop`. It needs `docker`, `curl` and `jq` and no outbound network:
 
@@ -310,6 +305,5 @@ GitHub Actions (`.github/workflows/ci.yml`) does this on every push and pull req
 
 ## License
 
-GPL-2.0-or-later, see `LICENSE`. tinycron links [lwan](https://lwan.ws) (GPL-2.0-or-later, by Leandro Pereira)
-statically, so the binary and the Docker image are distributed under the same license. lwan is not included in this
-repository: the `Dockerfile` fetches a pinned commit at build time.
+GPL-2.0-or-later, see `LICENSE`. The Rust crates it builds on (axum, tokio, serde, rusqlite with SQLite) are under
+MIT, Apache-2.0 or public domain terms, which allow that.
