@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub type Output = Arc<Mutex<Vec<u8>>>;
 
-/// Exit code of a run that hit its timeout, the same as a shell task killed with SIGKILL.
+/// Exit code of a run that hit its timeout (128 + SIGKILL, as a killed process would get).
 pub const TIMEOUT_CODE: i32 = 137;
 
 fn append(out: &Output, s: &str, cap: usize) {

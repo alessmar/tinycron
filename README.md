@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/alessmar/tinycron/actions/workflows/ci.yml/badge.svg)](https://github.com/alessmar/tinycron/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/alessmar/tinycron)](LICENSE)
-![Docker image](https://img.shields.io/badge/docker%20image-~18%20MB-2496ED?logo=docker&logoColor=white)
+![Docker image](https://img.shields.io/badge/docker%20image-~17%20MB-2496ED?logo=docker&logoColor=white)
 ![RAM](https://img.shields.io/badge/RAM-~7%20MB%20idle-success)
 
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
@@ -16,8 +16,8 @@ every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, [Rhai](https
 
 - Web UI to create, edit, pause, run and delete tasks, with a cron schedule, a timeout and a "next run" preview.
 - Every run keeps its output, exit code, duration and the exact command it executed.
-- Tasks are shell commands, or plugin functions written as [Rhai](https://rhai.rs) scripts. Plugins can be uploaded from the UI.
-- One binary, SQLite storage, about 7 MB of RSS at idle and a Docker image of about 18 MB.
+- Tasks run plugin functions written as [Rhai](https://rhai.rs) scripts; there are no shell commands. Plugins can be uploaded from the UI.
+- One binary, SQLite storage, about 7 MB of RSS at idle and a Docker image of about 17 MB.
 
 ## Run
 
@@ -33,8 +33,8 @@ To build it yourself, run `docker build -t tinycron .` and use `tinycron` as the
 With Docker Compose instead: `docker compose up -d --build`, or
 `BIND_ADDRESS="$(tailscale ip -4)" docker compose up -d --build` to publish it on another address.
 
-Open `http://127.0.0.1:7172` (or the address you bound). Anyone who can reach the port can run commands on the host,
-so restrict it, for example with a firewall or a Tailscale ACL. The API requires an `X-Requested-With: tinycron`
+Open `http://127.0.0.1:7172` (or the address you bound). Anyone who can reach the port can upload and run scripts,
+which can make HTTP requests, send email and read every secret, so restrict it, for example with a firewall or a Tailscale ACL. The API requires an `X-Requested-With: tinycron`
 header, which stops a web page open in a browser on the same network from posting tasks cross-origin.
 
 | Env var | Default | Meaning |
@@ -46,34 +46,24 @@ header, which stops a web page open in a browser on the same network from postin
 
 ## The image
 
-About 18 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
+About 17 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
 base only provides the CA bundle, time zone data, `/etc/passwd` with `nobody` (uid 65534) and `nsswitch.conf`. On top
 of it the `Dockerfile` copies glibc 2.36 and the few shared libraries `tinycron` links to (an `ldd` loop in the
-`rootfs` stage), taken from the same Debian bookworm it is built on, plus a static busybox. SQLite and TLS (rustls)
-are compiled into the binary.
-There is no package manager and no other userland. It runs as `nobody`.
+`rootfs` stage), taken from the same Debian bookworm it is built on. SQLite and TLS (rustls) are compiled into the
+binary. There is no shell, no package manager and no other userland. It runs as `nobody`.
 
-- **Shell and tools:** `/bin/sh` is busybox `ash`, with 269 busybox applets (`awk`, `sed`, `grep`, `find`, `xargs`,
-  `tar`, `gzip`, `xz`, `unzip`, `nc`, `ps`, `timeout`, `df`, `date` and so on; `busybox --list` shows all of them).
-  Scripts that need `bash`, `perl`, `curl`, `jq` or `pkill`, or GNU-only options such as `grep -P` or `find -printf`,
-  will not run as they are. Use a script plugin, or add the tool: install its Debian package in the `rootfs` stage, copy the
-  binary, and add it to the `ldd` loop (bash, curl, jq and pkill add about 6 MB together, perl about 9 MB).
-- **`wget` does not verify TLS certificates** (busybox says so on every call). Do not send credentials with it. A
-  script plugin's `http_get` does verify.
 - **Pinned bases:** every image used by the build is pinned by its sha256 digest (the tag is kept for readability):
   `rust:1-slim-bookworm` (the build stage), `debian:bookworm-slim` (the stage that collects the libraries) and
   `gcr.io/distroless/static-debian12` (the final image) in the `Dockerfile`, and the BuildKit image that the CI's
   buildx runs in `.github/workflows/ci.yml`. Dependabot (`.github/dependabot.yml`) opens a weekly pull request when a
   digest moves, and the CI has to pass before it is merged. To update by hand:
-  `docker buildx imagetools inspect debian:bookworm-slim` (or `rust:1-slim-bookworm`) prints the new `Digest:` to paste in. The apt package the
-  `rootfs` stage installs (busybox) is the part that is not pinned: it comes from the pinned Debian image's
-  repositories at build time, so rebuilding picks up Debian security updates.
+  `docker buildx imagetools inspect debian:bookworm-slim` (or `rust:1-slim-bookworm`) prints the new `Digest:` to paste in.
 - **Other bases:** distroless `base-debian12` plus the missing libraries came to about 37 MB, so `static` with only
   the needed glibc pieces is the smaller choice.
 
 ## Secrets
 
-Plugins and tasks read credentials from environment variables. To keep them out of `docker run` flags, env files and
+Plugins read credentials from environment variables. To keep them out of `docker run` flags, env files and
 `docker inspect`, use Docker secrets: tinycron turns every file in `/run/secrets/` into an environment variable
 named after the file, before any job starts (a variable that is already set wins). Values keep real newlines, so a PEM
 key can be stored as an ordinary multi-line file, and one trailing newline is removed. Only the names are logged.
@@ -82,7 +72,7 @@ Docker Swarm is not needed: Compose mounts file-based secrets at `/run/secrets` 
 create` plus a service with `secrets:` works the same way and mounts them at the same place.
 
 1. Put one file per variable in `secrets/` (ignored by Git; the file name is the variable name), for example an API
-   token that a plugin or task needs:
+   token that a plugin needs:
 
        mkdir -p secrets && chmod 700 secrets
        printf '%s' 'the-token-value' > secrets/API_TOKEN
@@ -105,19 +95,19 @@ create` plus a service with `secrets:` works the same way and mounts them at the
        docker rm -f tinycron
        docker compose up -d --build
 
-4. Check without printing the value: run a task with the command `echo "${#API_TOKEN} characters"`.
+4. Check without printing the value: run a plugin that does `print(env("API_TOKEN").len() + " characters")`.
 
 To add another secret, add its file and list it in both places of the override file. To change one, edit the file and
 run `docker compose up -d --force-recreate`.
 
-What this does not protect against: every task runs as the same user as the server, so anyone who can create a task
-can read the secrets, for example with a task running `env` or `cat /run/secrets/*`. The network is the only access
+What this does not protect against: every script can call `env`, so anyone who can upload a plugin can read the
+secrets. The network is the only access
 control, so only keep secrets here that everyone who can reach the page may use.
 
 Behaviour worth knowing:
 - Cron uses the server's local time zone (`TZ`), 5 fields, `*`, lists, ranges and `/step`. When both day-of-month and day-of-week are set, either may match.
-- Commands run with `/bin/sh -c`, which in the image is busybox `ash` (see "The image" below). A task never overlaps itself. On timeout the whole process group gets SIGKILL.
-- Runs are started by a runner thread. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it at once: a script plugin on its own thread, a shell command in its own child process. Every descriptor the server opens (sockets, the database) is close-on-exec, so a child holds none of them. A panic anywhere stops the whole process, so Docker restarts it rather than leaving a server whose runner is gone.
+- A task's command is `@plugin` or `@plugin:function`, optionally followed by arguments. Shell commands are refused when a task is saved; a task saved before that fails every run with a message saying so, until it is edited. A task never overlaps itself.
+- Runs are started by a runner thread. "Run now" and the scheduler only queue a run (status `queued`), and the runner starts it at once, each run on its own thread. A bug in tinycron while a script runs fails that run only. If the runner thread itself fails, the process exits, so Docker restarts it rather than leaving a server whose runner is gone.
 - Each run keeps its first 64 KB of output. The last 100 runs per task are kept. Runs left "running" by a crash become "aborted" at startup.
 - Memory stays flat as runs accumulate. SQLite is configured to checkpoint every 64 pages and to truncate the write-ahead log to 256 KB (its default is a 4 MB log that the kernel keeps cached, which looks like memory growing with every run in `docker stats`). What remains is the data itself: up to 100 runs of 64 KB per task in the database file.
 
@@ -199,8 +189,7 @@ a run never reads a half-written plugin, and uploading the same name again repla
 `TINYCRON_PLUGINS` (`/plugins` in the image, the volume), so it survives restarts and image updates. A plugin that
 ships with tinycron cannot be replaced or removed this way.
 
-Anyone who can reach the page can upload a script, and create a task that runs any shell command, so bind the port to
-a network you trust.
+Anyone who can reach the page can upload a script and run it, so bind the port to a network you trust.
 
 ### Where to put it
 
@@ -214,7 +203,8 @@ a network you trust.
 With the named volume (the `docker run` command above already creates and mounts it):
 
     docker cp hello.rhai tinycron:/plugins/hello.rhai     # nothing to restart: it appears in the task dialog
-    docker exec tinycron rm /plugins/hello.rhai           # remove it again
+
+The image has no shell, so remove a plugin from the **Plugins** page (or `POST /api/plugins/<name>/delete`).
 
 The volume survives `docker rm` and image rebuilds, so plugins you add stay installed. Tasks are stored in the
 database (`tinycron-data`), not in the volume, so they keep pointing at a plugin by name. The server looks in each `TINYCRON_PLUGINS` directory in order, and the

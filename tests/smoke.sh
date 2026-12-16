@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # End-to-end smoke test of a built tinycron image:  tests/smoke.sh <image> [port]
-# Needs docker, curl and jq. It only uses shell tasks, so it needs no outbound network.
+# Needs docker, curl and jq. Its tasks run scripts it uploads, so it needs no outbound network.
 set -euo pipefail
 
 IMAGE=${1:?usage: tests/smoke.sh <image> [port]}
@@ -52,28 +52,30 @@ plugins=$(api "$URL/api/plugins")
 expect "bundled plugin is listed" "$(echo "$plugins" | jq -r '.available | index("public_ip") != null')" true || true
 echo "$plugins" | jq -e '.available | index("public_ip") != null' >/dev/null || echo "  /api/plugins answered: $plugins"
 
-echo "tasks and runs"
-id=$(new_task "hello" 'echo hello; echo "uid=$(id -u)"')
-r1=$(run_task "$id")
-expect "shell task succeeds" "$(wait_run "$r1")" ok
-expect "output is captured" "$(api "$URL/api/runs/$r1" | jq -r '.output | contains("hello")')" true
-expect "runs as an unprivileged user" "$(api "$URL/api/runs/$r1" | jq -r '.output | contains("uid=65534")')" true
-expect "the executed command is recorded" "$(api "$URL/api/runs/$r1" | jq -r .command)" 'echo hello; echo "uid=$(id -u)"'
-api --data-urlencode "name=hello" -d 'cron=0 0 1 1 *&timeout_s=20&enabled=0' --data-urlencode 'command=echo changed' "$URL/api/tasks/$id/update" >/dev/null
-r2=$(run_task "$id")
-wait_run "$r2" >/dev/null
-expect "a later run records the new command" "$(api "$URL/api/runs/$r2" | jq -r .command)" 'echo changed'
-expect "an earlier run keeps its original command" "$(api "$URL/api/runs/$r1" | jq -r '.command | contains("hello")')" true
-fail_id=$(new_task "failing" 'echo oops >&2; exit 3')
-rf=$(run_task "$fail_id")
-expect "a failing command is reported as failed" "$(wait_run "$rf")" failed
-expect "its exit code is kept" "$(api "$URL/api/runs/$rf" | jq -r .exit_code)" 3
-slow_id=$(new_task "slow" 'sleep 30' 2)
-rs=$(run_task "$slow_id")
-expect "a command over its timeout is killed" "$(wait_run "$rs")" timeout
-
 up() { curl -s -o /dev/null -w '%{http_code}' -H "$H" -H 'Content-Type: application/octet-stream' -X POST --data-binary @"$1" "$URL/api/plugins/$2"; }
 work=$(mktemp -d)
+
+echo "tasks and runs"
+cat > "$work/w.rhai" <<'RHAI'
+fn main(args) { print("hello " + args[0]); }
+fn fail() { print("oops"); 3 }
+fn spin() { loop {} }
+RHAI
+expect "the test script is uploaded" "$(up "$work/w.rhai" smokework)" 200
+id=$(new_task "hello" '@smokework one')
+r1=$(run_task "$id")
+expect "a task succeeds" "$(wait_run "$r1")" ok
+expect "output is captured" "$(api "$URL/api/runs/$r1" | jq -r .output)" "hello one"
+expect "the executed command is recorded" "$(api "$URL/api/runs/$r1" | jq -r .command)" '@smokework one'
+api --data-urlencode "name=hello" -d 'cron=0 0 1 1 *&timeout_s=20&enabled=0' --data-urlencode 'command=@smokework two' "$URL/api/tasks/$id/update" >/dev/null
+r2=$(run_task "$id")
+wait_run "$r2" >/dev/null
+expect "a later run records the new command" "$(api "$URL/api/runs/$r2" | jq -r .command)" '@smokework two'
+expect "an earlier run keeps its original command" "$(api "$URL/api/runs/$r1" | jq -r .command)" '@smokework one'
+rf=$(run_task "$(new_task "failing" '@smokework:fail')")
+expect "a failing run is reported as failed" "$(wait_run "$rf")" failed
+expect "its exit code is kept" "$(api "$URL/api/runs/$rf" | jq -r .exit_code)" 3
+expect "a shell command is refused" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=* * * * *' --data-urlencode 'command=echo hi' "$URL/api/tasks")" 400
 
 echo "script plugins"
 cat > "$work/s.rhai" <<'RHAI'
@@ -106,16 +108,16 @@ expect "a bad name is refused" "$(up "$work/s.rhai" 'bad.name')" 400
 expect "removing it again works" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/plugins/smokescript/delete")" 200
 expect "it is gone from the list" "$(api "$URL/api/plugins" | jq -r '.available | index("smokescript") == null')" true
 expect "a shipped plugin cannot be removed" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/plugins/public_ip/delete")" 404
-rm -f "$work/s.rhai" "$work/bad.rhai" "$work/bin.so"; rmdir "$work"
+rm -f "$work/s.rhai" "$work/bad.rhai" "$work/bin.so"
 
 echo "validation"
-expect "a bad cron expression is rejected" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=not a cron' --data-urlencode 'command=true' "$URL/api/tasks")" 400
+expect "a bad cron expression is rejected" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=not a cron' --data-urlencode 'command=@smokework' "$URL/api/tasks")" 400
 expect "an unknown plugin is rejected" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=* * * * *' --data-urlencode 'command=@nosuchplugin' "$URL/api/tasks")" 400
-expect "a task cannot overlap itself" "$(id=$(new_task overlap 'sleep 2'); run_task "$id" >/dev/null; curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/tasks/$id/run")" 400
+expect "a task cannot overlap itself" "$(id=$(new_task overlap '@smokework:spin' 2); run_task "$id" >/dev/null; curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/tasks/$id/run")" 400
 
 echo "concurrency (6 tasks, 5 rounds, all started at the same instant)"
 ids=()
-for n in 1 2 3 4 5 6; do ids+=("$(new_task "burst$n" "echo task-$n")"); done
+for n in 1 2 3 4 5 6; do ids+=("$(new_task "burst$n" "@smokework task-$n")"); done
 for _ in 1 2 3 4 5; do
     for t in "${ids[@]}"; do api -X POST -d '' "$URL/api/tasks/$t/run" >/dev/null & done
     wait
@@ -132,6 +134,8 @@ expect "every burst run finished ok" "$good/$total" "30/30"
 expect "no run is stuck" "$(for t in "${ids[@]}"; do api "$URL/api/tasks/$t/runs" | jq '[.[] | select(.status == "queued" or .status == "running")] | length'; done | paste -sd+ | bc)" 0
 expect "the server is still running" "$(docker inspect -f '{{.State.Running}}' "$NAME")" true
 expect "no database or runner errors were logged" "$(docker logs "$NAME" 2>&1 | grep -ciE 'i/o|cannot save|runner process exited|segfault' || true)" 0
+
+rm -f "$work/w.rhai"; rmdir "$work"
 
 echo "shutdown"
 start=$(date +%s)

@@ -23,7 +23,6 @@ ureq = "3.6.0"
 url = "2.5.9"
 
 [profile.release]
-panic = "abort" # a panic anywhere (the runner thread included) stops the process, so Docker restarts it
 lto = true
 codegen-units = 1
 strip = true

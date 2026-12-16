@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // tinycron: a cron with a web UI. HTTP API (axum), SQLite store, scheduler and job runner, Rhai script plugins.
 //
-// One process: the web server and the runner are threads. Script plugins run on a job thread; a shell command runs
-// in a forked child. Rust opens every descriptor close-on-exec, so that child only holds stdin, stdout and stderr.
+// One process: the web server and the runner are threads, and every run is a Rhai script on its own job thread.
+// Tasks cannot run shell commands.
 mod cron;
 mod jwt;
 mod mail;
@@ -11,13 +11,10 @@ mod script;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, OsStr, OsString, c_int};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,67 +181,29 @@ struct Job {
     command: String,
 }
 
-fn pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: pipe2 just returned these two descriptors and nothing else owns them.
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-/// Runs a shell command in a child and collects its output until it exits or times out. Returns the exit code.
-fn run_child(j: &Job, t0: Instant, out: &mut Vec<u8>, timed_out: &mut bool) -> std::io::Result<i32> {
-    let (r, w) = pipe()?;
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg0("sh").arg("-c").arg(&j.command);
-    cmd.stdin(Stdio::null()).stdout(Stdio::from(w.try_clone()?)).stderr(Stdio::from(w)).process_group(0);
-    let mut child = cmd.spawn()?;
-    drop(cmd); // closes our copies of the write ends, so the pipe reaches EOF when the job exits
-
-    let mut f = File::from(r);
-    let deadline = t0 + Duration::from_secs(j.timeout_s as u64);
-    let mut buf = [0u8; 4096];
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            *timed_out = true;
-            break;
-        }
-        let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::poll(&mut p, 1, left.as_millis().clamp(1, 60_000) as c_int) } <= 0 {
-            continue;
-        }
-        match f.read(&mut buf) {
-            Ok(0) | Err(_) => break, // EOF: every writer closed the pipe
-            Ok(n) => out.extend_from_slice(&buf[..n.min(OUT_CAP - out.len())]),
-        }
-    }
-    if *timed_out {
-        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    }
-    drop(f);
-    let st = child.wait()?;
-    Ok(st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)))
-}
-
 fn job_main(j: Job) {
     let t0 = Instant::now();
-    let (mut out, mut timed_out) = (Vec::new(), false);
-    let code = if let Some((path, func, args)) = script_job(&j.command) {
+    let mut timed_out = false;
+    let (code, out) = if let Some((path, func, args)) = script_job(&j.command) {
         let buf = script::Output::default();
-        let (code, t) = script::run(&path, &func, args, t0 + Duration::from_secs(j.timeout_s as u64), &buf, OUT_CAP);
-        timed_out = t;
-        out = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
-        code
+        let deadline = t0 + Duration::from_secs(j.timeout_s as u64);
+        // A bug in a host function must fail this run, not the server.
+        let r = std::panic::catch_unwind(|| script::run(&path, &func, args, deadline, &buf, OUT_CAP));
+        let mut out = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+        match r {
+            Ok((code, t)) => {
+                timed_out = t;
+                (code, out)
+            }
+            Err(_) => {
+                out.extend_from_slice(b"\nERROR: internal error in tinycron while running the script\n");
+                (-1, out)
+            }
+        }
     } else if j.command.starts_with('@') {
-        out = b"ERROR: plugin not found (removed since the task was saved?)\n".to_vec();
-        127
+        (127, b"ERROR: plugin not found (removed since the task was saved?)\n".to_vec())
     } else {
-        run_child(&j, t0, &mut out, &mut timed_out).unwrap_or_else(|e| {
-            eprintln!("run {}: cannot start: {e}", j.run_id);
-            -1
-        })
+        (127, b"ERROR: shell commands are not supported: edit the task to run a plugin (@name or @name:function)\n".to_vec())
     };
     let status = if timed_out { "timeout" } else if code == 0 { "ok" } else { "failed" };
     let ms = t0.elapsed().as_millis() as i64;
@@ -495,7 +454,10 @@ fn save_task(id: i64, f: TaskForm) -> ApiResult {
     if cmd.is_empty() || cmd.len() > COMMAND_MAX {
         return Err(bad("command is required (max 4095 chars)"));
     }
-    if let Some(why) = cmd.starts_with('@').then(|| plugin_spec_error(&cmd)).flatten() {
+    if !cmd.starts_with('@') {
+        return Err(bad("command must be a plugin: @name or @name:function, optionally followed by arguments"));
+    }
+    if let Some(why) = plugin_spec_error(&cmd) {
         return Err(bad(why));
     }
     let timeout = f.timeout_s.map_or(3600, |t| t.trim().parse::<i64>().unwrap_or(0));
@@ -733,8 +695,13 @@ fn main() {
     unsafe { libc::signal(libc::SIGTERM, on_sigterm as extern "C" fn(c_int) as libc::sighandler_t) };
     let (tx, rx) = mpsc::channel();
     let _ = WAKE.set(tx);
-    // panic = "abort" in Cargo.toml: if the runner dies the whole process exits and Docker restarts it.
-    std::thread::Builder::new().name("runner".into()).stack_size(256 * 1024).spawn(move || runner(rx)).expect("runner thread");
+    // runner() never returns, so this only exits on a panic: then Docker restarts the server rather than leaving one
+    // whose runner is gone.
+    let spawn = move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(rx)));
+        std::process::exit(1)
+    };
+    std::thread::Builder::new().name("runner".into()).stack_size(256 * 1024).spawn(spawn).expect("runner thread");
 
     // One runtime thread keeps the footprint small. shortcut: handlers call SQLite directly, so a request waiting on
     // a locked database (busy_timeout, 5 s) holds up the others; move them to spawn_blocking if that ever shows.
