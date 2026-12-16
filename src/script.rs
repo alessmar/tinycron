@@ -111,7 +111,12 @@ fn engine(deadline: Instant, out: Output, cap: usize) -> Engine {
     e.on_progress(move |_| (Instant::now() >= deadline).then(|| Dynamic::from("timeout")));
     e.register_fn("env", |k: &str| std::env::var(k).map_or(Dynamic::UNIT, Dynamic::from));
     e.register_fn("parse_json", |s: &str| -> Fallible<Dynamic> { serde_json::from_str(s).map_err(|e| format!("parse_json: {e}").into()) });
-    e.register_fn("to_json", |v: Dynamic| -> Fallible<String> { serde_json::to_string(&v).map_err(|e| format!("to_json: {e}").into()) });
+    // Rhai's own map.to_json() escapes strings Rust-style ("\u{a0}"), which is not JSON: these exact-type versions
+    // take precedence over it.
+    let to_json = |v: &Dynamic| -> Fallible<String> { serde_json::to_string(v).map_err(|e| format!("to_json: {e}").into()) };
+    e.register_fn("to_json", move |v: Dynamic| to_json(&v));
+    e.register_fn("to_json", move |m: Map| to_json(&Dynamic::from(m)));
+    e.register_fn("to_json", move |a: Array| to_json(&Dynamic::from(a)));
     e.register_fn("unix_time", || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
     e.register_fn("random_hex", |n: i64| -> Fallible<String> { crate::jwt::random_hex(n.clamp(0, 1024) as usize).map_err(Into::into) });
     e.register_fn("jwt_sign", |header: Map, claims: Map, key: &str| -> Fallible<String> {
@@ -226,7 +231,7 @@ mod tests {
             fn boom() { inner() }
             fn inner() { throw "boom"; }
             fn spin() { loop {} }
-            fn json() { let m = parse_json(`{"a":[1,2]}`); print(to_json(m.a)); }
+            fn json() { let m = parse_json(`{"a":[1,2]}`); print(to_json(m.a)); print(to_json(#{ t: "a\u00a0b" })); print(#{ t: "a\u00a0b" }.to_json()); }
         "#;
         assert_eq!(go(src, "main", &["a", "b"], 5), (0, false, "hi 2\n".into()));
         let (code, timed_out, _) = go(src, "spin", &[], 1);
@@ -236,7 +241,7 @@ mod tests {
         let (code, _, text) = go(src, "boom", &[], 5);
         assert!(code == 1 && text.contains("boom"), "{text}");
         assert_eq!(go(src, "spin", &[], 1).0, TIMEOUT_CODE);
-        assert_eq!(go(src, "json", &[], 5).2, "[1,2]\n");
+        assert_eq!(go(src, "json", &[], 5).2, "[1,2]\n{\"t\":\"a\u{a0}b\"}\n{\"t\":\"a\u{a0}b\"}\n");
         assert_eq!(go(src, "missing", &[], 5).0, 127);
         assert!(compile("not a script").is_err() && compile("let x = 1;").is_err());
     }
