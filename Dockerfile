@@ -3,15 +3,15 @@
 #
 # Runtime image: Google's distroless static base (CA bundle, time zone data, /etc/passwd with nobody, nsswitch.conf)
 # plus glibc and the few shared libraries tinycron links to, copied from the same Debian release it is built on (the
-# Rust image and distroless Debian 12 are bookworm too). There is no shell: tasks only run Rhai scripts.
+# Rust image and distroless Debian 12 are bookworm too). There is no shell: tasks only run JavaScript plugins.
 FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
 COPY . /src
-# SQLite and TLS (rustls) are compiled in. Script plugins (plugins/*.rhai) need no build.
+# SQLite, TLS (rustls) and QuickJS are compiled in. Script plugins (plugins/*.js) need no build.
 RUN cd /src && cargo test --release --locked && cargo build --release --locked
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS rootfs
 COPY --from=build /src/target/release/tinycron /out/usr/local/bin/tinycron
-COPY --from=build /src/plugins/*.rhai /out/usr/local/lib/tinycron/plugins/
+COPY --from=build /src/plugins/*.js /out/usr/local/lib/tinycron/plugins/
 RUN set -e; L=/out/lib/x86_64-linux-gnu; mkdir -p $L /out/lib64 /out/tmp /out/data /out/plugins; \
     # glibc and every library tinycron links to, plus the glibc modules that are only dlopen()ed (name lookups) \
     { ldd /out/usr/local/bin/tinycron | awk '/=> \//{print $3}'; \

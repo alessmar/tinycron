@@ -56,12 +56,12 @@ up() { curl -s -o /dev/null -w '%{http_code}' -H "$H" -H 'Content-Type: applicat
 work=$(mktemp -d)
 
 echo "tasks and runs"
-cat > "$work/w.rhai" <<'RHAI'
-fn main(args) { print("hello " + args[0]); }
-fn fail() { print("oops"); 3 }
-fn spin() { loop {} }
-RHAI
-expect "the test script is uploaded" "$(up "$work/w.rhai" smokework)" 200
+cat > "$work/w.js" <<'JS'
+export function main(args) { print("hello " + args[0]); }
+export function fail() { print("oops"); return 3; }
+export function spin() { for (;;) {} }
+JS
+expect "the test script is uploaded" "$(up "$work/w.js" smokework)" 200
 id=$(new_task "hello" '@smokework one')
 r1=$(run_task "$id")
 expect "a task succeeds" "$(wait_run "$r1")" ok
@@ -78,13 +78,14 @@ expect "its exit code is kept" "$(api "$URL/api/runs/$rf" | jq -r .exit_code)" 3
 expect "a shell command is refused" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=* * * * *' --data-urlencode 'command=echo hi' "$URL/api/tasks")" 400
 
 echo "script plugins"
-cat > "$work/s.rhai" <<'RHAI'
-fn main(args) { print("hello " + args.len()); }
-fn seven() { 7 }
-fn boom() { throw "boom"; }
-fn spin() { loop {} }
-RHAI
-expect "a script is uploaded" "$(up "$work/s.rhai" smokescript)" 200
+cat > "$work/s.js" <<'JS'
+export function main(args) { print("hello " + args.length); }
+export function seven() { return 7; }
+export function boom() { throw new Error("boom"); }
+export function spin() { for (;;) {} }
+function helper() {}
+JS
+expect "a script is uploaded" "$(up "$work/s.js" smokescript)" 200
 expect "it is listed and removable" "$(api "$URL/api/plugins" | jq -r '(.available | index("smokescript") != null) and (.removable | index("smokescript") != null)')" true
 rs1=$(run_task "$(new_task "script" '@smokescript a b')")
 expect "a script function runs with its arguments" "$(wait_run "$rs1"):$(api "$URL/api/runs/$rs1" | jq -r .output)" "ok:hello 2"
@@ -94,21 +95,23 @@ rs3=$(run_task "$(new_task "script throw" '@smokescript:boom')")
 expect "a throw fails the run with its message" "$(wait_run "$rs3"):$(api "$URL/api/runs/$rs3" | jq -r '.output | contains("boom")')" failed:true
 rs4=$(run_task "$(new_task "script loop" '@smokescript:spin' 2)")
 expect "a script over its timeout is stopped" "$(wait_run "$rs4")" timeout
+expect "a function the script does not export is rejected when saving" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=* * * * *' --data-urlencode 'command=@smokescript:helper' "$URL/api/tasks")" 400
+expect "the exported functions are listed" "$(api "$URL/api/plugins" | jq -c '.functions.smokescript')" '["boom","main","seven","spin"]'
 expect "a missing script function is rejected when saving" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=* * * * *' --data-urlencode 'command=@smokescript:nofn' "$URL/api/tasks")" 400
 expect "removing the script works" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/plugins/smokescript/delete")" 200
 
 echo "plugin upload checks"
-expect "an uploaded script is listed and removable" "$(up "$work/s.rhai" smokescript >/dev/null; api "$URL/api/plugins" | jq -r '(.available | index("smokescript") != null) and (.removable | index("smokescript") != null)')" true
-printf 'fn main( {\n' > "$work/bad.rhai"
-expect "a script that does not compile is refused" "$(up "$work/bad.rhai" broken)" 400
+expect "an uploaded script is listed and removable" "$(up "$work/s.js" smokescript >/dev/null; api "$URL/api/plugins" | jq -r '(.available | index("smokescript") != null) and (.removable | index("smokescript") != null)')" true
+printf 'export function main( {\n' > "$work/bad.js"
+expect "a script that does not compile is refused" "$(up "$work/bad.js" broken)" 400
 printf '\177ELF\002\001\001\000\377\376' > "$work/bin.so"
 expect "a binary file is refused" "$(up "$work/bin.so" binary)" 400
-expect "a shipped plugin cannot be replaced" "$(up "$work/s.rhai" public_ip)" 400
-expect "a bad name is refused" "$(up "$work/s.rhai" 'bad.name')" 400
+expect "a shipped plugin cannot be replaced" "$(up "$work/s.js" public_ip)" 400
+expect "a bad name is refused" "$(up "$work/s.js" 'bad.name')" 400
 expect "removing it again works" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/plugins/smokescript/delete")" 200
 expect "it is gone from the list" "$(api "$URL/api/plugins" | jq -r '.available | index("smokescript") == null')" true
 expect "a shipped plugin cannot be removed" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" -X POST -d '' "$URL/api/plugins/public_ip/delete")" 404
-rm -f "$work/s.rhai" "$work/bad.rhai" "$work/bin.so"
+rm -f "$work/s.js" "$work/bad.js" "$work/bin.so"
 
 echo "validation"
 expect "a bad cron expression is rejected" "$(curl -s -o /dev/null -w '%{http_code}' -H "$H" --data-urlencode 'name=x' -d 'cron=not a cron' --data-urlencode 'command=@smokework' "$URL/api/tasks")" 400
@@ -135,7 +138,7 @@ expect "no run is stuck" "$(for t in "${ids[@]}"; do api "$URL/api/tasks/$t/runs
 expect "the server is still running" "$(docker inspect -f '{{.State.Running}}' "$NAME")" true
 expect "no database or runner errors were logged" "$(docker logs "$NAME" 2>&1 | grep -ciE 'i/o|cannot save|runner process exited|segfault' || true)" 0
 
-rm -f "$work/w.rhai"; rmdir "$work"
+rm -f "$work/w.js"; rmdir "$work"
 
 echo "shutdown"
 start=$(date +%s)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// tinycron: a cron with a web UI. HTTP API (axum), SQLite store, scheduler and job runner, Rhai script plugins.
+// tinycron: a cron with a web UI. HTTP API (axum), SQLite store, scheduler and job runner, JavaScript script plugins.
 //
-// One process: the web server and the runner are threads, and every run is a Rhai script on its own job thread.
+// One process: the web server and the runner are threads, and every run is a JavaScript plugin on its own job thread.
 // Tasks cannot run shell commands.
 mod cron;
 mod jwt;
@@ -54,15 +54,6 @@ fn local_tm(t: i64) -> libc::tm {
     }
 }
 
-/// The current local time formatted with strftime (for script plugins: local_time).
-fn local_time_fmt(format: &str) -> String {
-    let (tm, Ok(f)) = (local_tm(now()), CString::new(format)) else { return String::new() };
-    let mut buf = [0u8; 256];
-    // SAFETY: strftime writes at most buf.len() bytes and returns how many.
-    let n = unsafe { libc::strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &tm) };
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
 fn access(path: &str, mode: c_int) -> bool {
     CString::new(path).is_ok_and(|p| unsafe { libc::access(p.as_ptr(), mode) } == 0)
 }
@@ -90,12 +81,12 @@ fn fn_ok(s: &str) -> bool {
     (1..=40).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-/// Path of the script <name>.rhai in the first plugins directory that has it.
+/// Path of the script <name>.js in the first plugins directory that has it.
 fn plugin_find(name: &str) -> Option<String> {
     if !ident_ok(name) {
         return None;
     }
-    plugin_dirs().split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}/{name}.rhai")).find(|p| access(p, libc::R_OK))
+    plugin_dirs().split(':').filter(|d| !d.is_empty()).map(|d| format!("{d}/{name}.js")).find(|p| access(p, libc::R_OK))
 }
 
 /// Why a "@name[:job]" task command cannot work, or None.
@@ -548,7 +539,7 @@ fn last_plugin_dir() -> Option<&'static str> {
     plugin_dirs().rsplit(':').next().filter(|d| !d.is_empty())
 }
 
-/// Sorted plugin names (file names minus ".rhai" or ".so") in dir.
+/// Sorted plugin names (file names minus ".js") in dir.
 fn plugin_names(dir: &str) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .into_iter()
@@ -556,7 +547,7 @@ fn plugin_names(dir: &str) -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let f = e.file_name().to_str()?.to_string();
-            f.strip_suffix(".rhai").filter(|b| ident_ok(b)).map(String::from)
+            f.strip_suffix(".js").filter(|b| ident_ok(b)).map(String::from)
         })
         .collect();
     names.sort();
@@ -567,7 +558,7 @@ async fn plugins() -> Json<Value> {
     let mut available = Vec::new();
     for d in plugin_dirs().split(':').filter(|d| !d.is_empty()) {
         // listed once, from the first directory that has it (the one a run would load)
-        available.extend(plugin_names(d).into_iter().filter(|n| plugin_find(n).is_some_and(|hit| hit == format!("{d}/{n}.rhai"))));
+        available.extend(plugin_names(d).into_iter().filter(|n| plugin_find(n).is_some_and(|hit| hit == format!("{d}/{n}.js"))));
     }
     // Uploaded plugins live in the last directory: those can be removed, and it decides whether uploading works.
     let up = last_plugin_dir().filter(|d| access(d, libc::W_OK | libc::X_OK));
@@ -581,17 +572,17 @@ async fn upload_plugin(Path(name): Path<String>, body: Bytes) -> ApiResult {
         return Err(bad("plugin names use A-Z a-z 0-9 _ - (1 to 40 characters)"));
     }
     if body.is_empty() {
-        return Err(bad("send the .rhai file as the request body"));
+        return Err(bad("send the .js file as the request body"));
     }
     if body.len() > UPLOAD_MAX {
         return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "the plugin is larger than 4 MB".into()));
     }
-    let src = std::str::from_utf8(&body).map_err(|_| bad("not a Rhai script (the file is not UTF-8 text)"))?;
-    script::compile(src).map_err(|e| bad(format!("not a usable Rhai script: {e}")))?;
+    let src = std::str::from_utf8(&body).map_err(|_| bad("not a JavaScript file (it is not UTF-8 text)"))?;
+    script::compile(src).map_err(|e| bad(format!("not a usable plugin script: {e}")))?;
     let Some(dir) = last_plugin_dir().filter(|d| access(d, libc::W_OK | libc::X_OK)) else {
         return Err(ApiError(StatusCode::FORBIDDEN, "no writable plugins directory (the last entry of TINYCRON_PLUGINS)".into()));
     };
-    let dst = format!("{dir}/{name}.rhai");
+    let dst = format!("{dir}/{name}.js");
     if plugin_find(&name).is_some_and(|other| other != dst) {
         return Err(bad("a plugin with that name ships with tinycron and cannot be replaced"));
     }
@@ -614,7 +605,7 @@ async fn delete_plugin(Path(name): Path<String>) -> ApiResult {
         return Err(bad("bad plugin name"));
     }
     let Some(dir) = last_plugin_dir() else { return Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin".into())) };
-    match fs::remove_file(format!("{dir}/{name}.rhai")) {
+    match fs::remove_file(format!("{dir}/{name}.js")) {
         Ok(()) => Ok(Json(json!({ "ok": true }))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError(StatusCode::NOT_FOUND, "not an uploaded plugin".into())),
         Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "not removable".into())),

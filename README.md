@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/alessmar/tinycron/actions/workflows/ci.yml/badge.svg)](https://github.com/alessmar/tinycron/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/alessmar/tinycron)](LICENSE)
-![Docker image](https://img.shields.io/badge/docker%20image-~17%20MB-2496ED?logo=docker&logoColor=white)
+![Docker image](https://img.shields.io/badge/docker%20image-~16%20MB-2496ED?logo=docker&logoColor=white)
 ![RAM](https://img.shields.io/badge/RAM-~7%20MB%20idle-success)
 
 A small Cronicle-style scheduler: a web UI to create, edit, run and delete tasks and to read the output of
-every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, [Rhai](https://rhai.rs) script plugins. About 7 MB RSS at idle.
+every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, JavaScript plugins run by [QuickJS](https://github.com/quickjs-ng/quickjs). About 7 MB RSS at idle.
 
 ![tinycron: a scheduled task with its run history, output and the command each run executed](docs/screenshot.png)
 
@@ -16,8 +16,8 @@ every run. Rust ([axum](https://github.com/tokio-rs/axum)), SQLite, [Rhai](https
 
 - Web UI to create, edit, pause, run and delete tasks, with a cron schedule, a timeout and a "next run" preview.
 - Every run keeps its output, exit code, duration and the exact command it executed.
-- Tasks run plugin functions written as [Rhai](https://rhai.rs) scripts; there are no shell commands. Plugins can be uploaded from the UI.
-- One binary, SQLite storage, about 7 MB of RSS at idle and a Docker image of about 17 MB.
+- Tasks run plugin functions written in JavaScript; there are no shell commands. Plugins can be uploaded from the UI.
+- One binary, SQLite storage, about 7 MB of RSS at idle and a Docker image of about 16 MB.
 
 ## Run
 
@@ -46,11 +46,11 @@ header, which stops a web page open in a browser on the same network from postin
 
 ## The image
 
-About 17 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
+About 16 MB, on Google's [distroless](https://github.com/GoogleContainerTools/distroless) `static-debian12` base. That
 base only provides the CA bundle, time zone data, `/etc/passwd` with `nobody` (uid 65534) and `nsswitch.conf`. On top
 of it the `Dockerfile` copies glibc 2.36 and the few shared libraries `tinycron` links to (an `ldd` loop in the
-`rootfs` stage), taken from the same Debian bookworm it is built on. SQLite and TLS (rustls) are compiled into the
-binary. There is no shell, no package manager and no other userland. It runs as `nobody`.
+`rootfs` stage), taken from the same Debian bookworm it is built on. SQLite, TLS (rustls) and the QuickJS engine are
+compiled into the binary. There is no shell, no package manager and no other userland. It runs as `nobody`.
 
 - **Pinned bases:** every image used by the build is pinned by its sha256 digest (the tag is kept for readability):
   `rust:1-slim-bookworm` (the build stage), `debian:bookworm-slim` (the stage that collects the libraries) and
@@ -113,80 +113,87 @@ Behaviour worth knowing:
 
 ## Plugins
 
-A plugin is a [Rhai](https://rhai.rs) script, `<name>.rhai`: a file of functions that tasks call by name. A task
-whose command starts with `@` runs one function:
+A plugin is a JavaScript module, `<name>.js`: tasks call the functions it exports by name. A task whose command
+starts with `@` runs one function:
 
 | Task command | Runs |
 |---|---|
-| `@backup` | `main` from `backup.rhai` |
-| `@backup:db` | `db` from `backup.rhai` |
+| `@backup` | `main` from `backup.js` |
+| `@backup:db` | `db` from `backup.js` |
 | `@backup:files /srv /home` | `files`, with `/srv` and `/home` as arguments |
 
 So one file can hold several jobs. In the task dialog you pick the plugin and the function from two dropdowns and
 type the arguments; the dialog writes the command for you. The server only lists the files, so a new one shows up
-without a restart. There is nothing to register. Saving a task compiles the script and checks that the function
-exists.
+without a restart. There is nothing to register. Saving a task loads the script and checks that it exports the
+function.
 
-A script can only do what the functions below allow: it has no file, process or socket access of its own. Its HTTP
-calls and email still go out with the server's network access and see its secrets through `env`, so only install
-scripts you trust.
+A script can only do what the functions below allow: it has no file, process or socket access of its own (no
+`require`, `fetch`, `fs` or `process`, and `import` of other modules is refused). Its HTTP calls and email still go
+out with the server's network access and see its secrets through `env`, so only install scripts you trust.
 
 Shipped plugin:
 - `public_ip` (`main`): prints this host's public IP address, as reported by ifconfig.co.
 
 ### Write a plugin
 
-    // hello.rhai
-    fn main(args) {                       // @hello Alice
-        print("hello, " + (if args.is_empty() { "world" } else { args[0] }));
+    // hello.js
+    export function main(args) {          // @hello Alice
+        print("hello, " + (args[0] ?? "world"));
     }
 
-    fn ip() {                             // @hello:ip
-        let r = http_get("https://ifconfig.co/ip");
-        if r.status != 200 { throw "ifconfig.co answered HTTP " + r.status; }
-        print(r.body);
+    export function ip() {                // @hello:ip
+        const r = http_get("https://ifconfig.co/ip");
+        if (r.status !== 200) throw new Error(`ifconfig.co answered HTTP ${r.status}`);
+        print(r.body.trim());
     }
 
-A script runs inside the server, on the run's own thread: there is nothing to compile, and it costs no extra process.
-Rhai is memory safe, so a script cannot crash the server, and the task timeout stops it between two operations.
+    function helper() {}                  // not exported: tasks cannot call it
 
-- A function takes no parameter or one, `args`: the words after the plugin name, as an array of strings. There is no
-  shell, so no quoting, globbing or `$VAR`.
-- Mark helpers `private fn`: tasks cannot call them and the Function dropdown leaves them out. Functions with two or
-  more parameters are left out too.
-- The return value is the exit code: nothing or `true` is a success (0), `false` is 1, an integer is itself.
-  `throw "message"` fails the run and puts the message in its log. A run stopped by its timeout gets 137.
-- `print` (and `debug`) write a line to the run log (the first 64 KB is kept). Do not print secrets.
-- Strings, arrays and maps are capped at 8 MB and a million items, so a runaway script fails instead of eating memory.
+A script runs inside the server in [QuickJS](https://github.com/quickjs-ng/quickjs) (modern JavaScript, ES2023), on
+the run's own thread and in a runtime of its own: there is nothing to compile, and it costs no extra process.
 
-Functions tinycron adds to Rhai:
+- Export the functions tasks may call. A function takes no parameter or one, `args`: the words after the plugin name,
+  as an array of strings. There is no shell, so no quoting, globbing or `$VAR`.
+- Functions that are not exported, or take two or more parameters, are helpers: tasks cannot call them and the
+  Function dropdown leaves them out.
+- The return value is the exit code: nothing or `true` is a success (0), `false` is 1, an integer is itself. An
+  `async` function is awaited. Throwing (`throw new Error("message")`) fails the run and puts the message and the stack
+  in its log. A run stopped by its timeout gets 137.
+- `print(...)` and `console.log(...)` write a line to the run log (the first 64 KB is kept); objects are printed as
+  JSON. Do not print secrets.
+- A script may use 64 MB of memory; past that it fails instead of eating the server's memory. The task timeout stops it
+  between two operations.
+- The top level of the file runs whenever the script is loaded (to list its functions too), so keep work, and every
+  function below, inside functions: called at the top level they throw.
+- `JSON.parse` and `JSON.stringify` handle JSON, and `Date` gives the time (`new Date()` is in the server's zone,
+  `TZ`). There is no `Intl`, `URL`, `crypto` or `fetch`: use the functions below, and format numbers and dates
+  yourself.
+
+Functions tinycron adds:
 
 | Function | Returns |
 |---|---|
-| `env(name)` | the environment variable (Docker secrets included, see "Secrets"), or `()` if unset |
-| `http_get(url)`, `http_get(url, headers)` | `#{ status, body }`; any status is returned, the script decides what is an error |
-| `http_post(url, body)`, `http_post(url, body, headers)` | the same, for a POST with a string body; headers is a map such as `#{ "Content-Type": "application/json" }` |
-| `parse_json(text)`, `to_json(value)` | a Rhai value from JSON text, and JSON text from a value |
+| `env(name)` | the environment variable (Docker secrets included, see "Secrets"), or `null` if unset |
+| `http_get(url)`, `http_get(url, headers)` | `{ status, body }`; any status is returned, the script decides what is an error |
+| `http_post(url, body)`, `http_post(url, body, headers)` | the same, for a POST with a string body; headers is an object such as `{ "Content-Type": "application/json" }` |
 | `jwt_sign(header, claims, key)` | a signed JWT: ES256 with an ECDSA P-256 key, EdDSA with an Ed25519 key (PEM, or base64 of the 32 or 64 key bytes); `alg` is set from the key |
-| `html_select(html, css)` | every element matching a CSS selector, in document order, as `#{ tag, text, lines, html, attrs }`: `text` has its white space collapsed, `lines` is its text split at line breaks, `html` is the inner HTML (select inside it again) and `attrs` its attributes |
+| `html_select(html, css)` | every element matching a CSS selector, in document order, as `{ tag, text, lines, html, attrs }`: `text` has its white space collapsed, `lines` is its text split at line breaks, `html` is the inner HTML (select inside it again) and `attrs` its attributes |
 | `url_join(base, href)` | `href` resolved against `base`, as a browser does for a link |
-| `smtp_send(#{ host, port, user, password, from, to, subject, text, html })` | the number of recipients; STARTTLS is required, `port` defaults to 587 and `user` to the address in `from`, `to` is a string (commas allowed) or an array, and `text`, `html` or both make the body |
+| `smtp_send({ host, port, user, password, from, to, subject, text, html })` | the number of recipients; STARTTLS is required, `port` defaults to 587 and `user` to the address in `from`, `to` is a string (commas allowed) or an array, and `text`, `html` or both make the body |
 | `random_hex(n)` | `n` random bytes as hex, for nonces |
-| `unix_time()` | seconds since 1970 |
-| `local_time(format)` | the current time in the server's zone (`TZ`), formatted with `strftime` codes such as `"%d/%m/%Y %H:%M"` |
 
 HTTP calls and email verify TLS certificates and give up when the task's timeout is reached.
 
 ### Upload a plugin
 
-Open **Plugins** in the header, choose the `.rhai` file, check the name that is suggested from the file name, and press
-Upload. The plugin shows up in the list as "uploaded" (with a remove button) and as a chip in the task dialog, ready to
-use as `@name`. The same from a shell:
+Open **Plugins** in the header, choose the `.js` file, check the name that is suggested from the file name, and press
+Upload. The plugin shows up in the list as "uploaded" (with a remove button) and in the Plugin dropdown of the task dialog,
+ready to use as `@name`. The same from a shell:
 
-    curl -X POST -H 'X-Requested-With: tinycron' --data-binary @hello.rhai http://127.0.0.1:7172/api/plugins/hello
+    curl -X POST -H 'X-Requested-With: tinycron' --data-binary @hello.js http://127.0.0.1:7172/api/plugins/hello
     curl -X POST -H 'X-Requested-With: tinycron' -d '' http://127.0.0.1:7172/api/plugins/hello/delete
 
-Rules: the body must be a Rhai script that compiles and defines at least one function, at most 4 MB, and the name
+Rules: the body must be a JavaScript module that loads and exports at least one function, at most 4 MB, and the name
 uses `A-Z a-z 0-9 _ -` (1 to 40 characters). The file is written next to its destination and renamed into place, so
 a run never reads a half-written plugin, and uploading the same name again replaces it. It goes to the last directory of
 `TINYCRON_PLUGINS` (`/plugins` in the image, the volume), so it survives restarts and image updates. A plugin that
@@ -196,7 +203,7 @@ Anyone who can reach the page can upload a script and run it, so bind the port t
 
 ### Where to put it
 
-| Setup | Put the `.rhai` in |
+| Setup | Put the `.js` in |
 |---|---|
 | Any setup | upload it in the UI (**Plugins**) or with the API call above |
 | Docker, named volume | the `/plugins` directory, backed by the `tinycron-plugins` volume |
@@ -205,7 +212,7 @@ Anyone who can reach the page can upload a script and run it, so bind the port t
 
 With the named volume (the `docker run` command above already creates and mounts it):
 
-    docker cp hello.rhai tinycron:/plugins/hello.rhai     # nothing to restart: it appears in the task dialog
+    docker cp hello.js tinycron:/plugins/hello.js             # nothing to restart: it appears in the task dialog
 
 The image has no shell, so remove a plugin from the **Plugins** page (or `POST /api/plugins/<name>/delete`).
 
@@ -256,5 +263,5 @@ GitHub Actions (`.github/workflows/ci.yml`) does this on every push and pull req
 
 ## License
 
-GPL-2.0-or-later, see `LICENSE`. The Rust crates it builds on (axum, tokio, serde, rusqlite with SQLite, Rhai, ureq, lettre, scraper) are under
+GPL-2.0-or-later, see `LICENSE`. The Rust crates it builds on (axum, tokio, serde, rusqlite with SQLite, rquickjs with QuickJS, ureq, lettre, scraper) are under
 MIT, Apache-2.0, ISC or public domain terms, which allow that.

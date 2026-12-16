@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Script plugins: <name>.rhai files whose functions tasks call as "@name" (fn main) or "@name:job" (fn job). They run
-// inside the server, on the job's thread: Rhai is memory safe, the task timeout stops a script between operations,
-// and the limits below cap what a script can allocate.
+// Script plugins: <name>.js files, JavaScript modules whose exported functions tasks call as "@name" (main) or
+// "@name:job" (job). Each run gets its own QuickJS runtime on the job's thread: no file, process or network access
+// except the host functions below, a memory cap, and the task timeout stops a script between two operations.
 
-use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, FnAccess, Map, Scope};
+use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Module, Object, Runtime, Value};
+use serde_json::{Map, Value as Json, json};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ pub type Output = Arc<Mutex<Vec<u8>>>;
 
 /// Exit code of a run that hit its timeout (128 + SIGKILL, as a killed process would get).
 pub const TIMEOUT_CODE: i32 = 137;
+const MEMORY_LIMIT: usize = 64 << 20;
 
 fn append(out: &Output, s: &str, cap: usize) {
     let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -18,72 +20,72 @@ fn append(out: &Output, s: &str, cap: usize) {
     o.extend_from_slice(&s.as_bytes()[..take]);
 }
 
-type Fallible<T> = Result<T, Box<EvalAltResult>>;
-
-fn http(method: &str, url: &str, body: Option<&str>, headers: &Map, deadline: Instant) -> Fallible<Map> {
+fn left(deadline: Instant) -> Result<Duration, String> {
     let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err("timeout".into());
-    }
+    if left.is_zero() { Err("timeout".into()) } else { Ok(left.min(Duration::from_secs(120))) }
+}
+
+fn text(v: &Json) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_string)
+}
+
+fn http(method: &str, url: &str, body: Option<&str>, headers: &Map<String, Json>, deadline: Instant) -> Result<Json, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false) // the script decides what a 404 means
-        .timeout_global(Some(left.min(Duration::from_secs(120))))
+        .timeout_global(Some(left(deadline)?))
         .user_agent("tinycron")
         .build()
         .into();
     let mut rq = ureq::http::Request::builder().method(method).uri(url);
     for (k, v) in headers {
-        rq = rq.header(k.as_str(), v.to_string());
+        rq = rq.header(k.as_str(), text(v));
     }
     let rq = rq.body(body.unwrap_or("").to_string()).map_err(|e| format!("{method} {url}: {e}"))?;
     let mut resp = agent.run(rq).map_err(|e| format!("{method} {url}: {e}"))?;
-    let mut m = Map::new();
-    m.insert("status".into(), Dynamic::from(resp.status().as_u16() as i64));
-    m.insert("body".into(), Dynamic::from(resp.body_mut().read_to_string().map_err(|e| format!("{method} {url}: {e}"))?));
-    Ok(m)
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().read_to_string().map_err(|e| format!("{method} {url}: {e}"))?;
+    Ok(json!({ "status": status, "body": body }))
 }
 
-/// html_select(html, css): every matching element in document order, as #{ tag, text, lines, html, attrs }. text is
+/// html_select(html, css): every matching element in document order, as { tag, text, lines, html, attrs }. text is
 /// all its text with white space collapsed; lines is one entry per text line (split at text nodes and line breaks),
 /// each collapsed and non-empty; html is the inner HTML, so a script can select inside it again.
-fn html_select(html: &str, selector: &str) -> Fallible<Array> {
+fn html_select(html: &str, selector: &str) -> Result<Json, String> {
     let sel = scraper::Selector::parse(selector).map_err(|e| format!("html_select: bad selector '{selector}': {e}"))?;
     let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let doc = scraper::Html::parse_document(html);
     Ok(doc
         .select(&sel)
         .map(|el| {
-            let lines: Array = el
-                .text()
-                .flat_map(|t| t.split(['\r', '\n']))
-                .map(collapse)
-                .filter(|l| !l.is_empty())
-                .map(Dynamic::from)
-                .collect();
-            let attrs: Map = el.value().attrs().map(|(k, v)| (k.into(), Dynamic::from(v.to_string()))).collect();
-            let mut m = Map::new();
-            m.insert("tag".into(), Dynamic::from(el.value().name().to_string()));
-            m.insert("text".into(), Dynamic::from(collapse(&el.text().collect::<Vec<_>>().join(" "))));
-            m.insert("lines".into(), Dynamic::from(lines));
-            m.insert("html".into(), Dynamic::from(el.inner_html()));
-            m.insert("attrs".into(), Dynamic::from(attrs));
-            Dynamic::from(m)
+            let lines: Vec<String> = el.text().flat_map(|t| t.split(['\r', '\n'])).map(collapse).filter(|l| !l.is_empty()).collect();
+            let attrs: Map<String, Json> = el.value().attrs().map(|(k, v)| (k.to_string(), v.into())).collect();
+            json!({
+                "tag": el.value().name(),
+                "text": collapse(&el.text().collect::<Vec<_>>().join(" ")),
+                "lines": lines,
+                "html": el.inner_html(),
+                "attrs": attrs,
+            })
         })
         .collect())
 }
 
-/// smtp_send(#{ host, port, user, password, from, to, subject, text, html }): see mail.rs. port defaults to 587 and
+/// smtp_send({ host, port, user, password, from, to, subject, text, html }): see mail.rs. port defaults to 587 and
 /// user to the address in from; to is a string (commas allowed) or an array of strings.
-fn smtp_send(m: Map, deadline: Instant) -> Fallible<i64> {
-    let get = |k: &str| m.get(k).filter(|v| !v.is_unit()).map(|v| v.to_string());
+fn smtp_send(m: &Map<String, Json>, deadline: Instant) -> Result<Json, String> {
+    let get = |k: &str| m.get(k).filter(|v| !v.is_null()).map(text);
     let need = |k: &str| get(k).filter(|v| !v.is_empty()).ok_or_else(|| format!("smtp_send: {k} is required"));
     let to = match m.get("to") {
-        Some(v) if v.is_array() => v.clone().into_array().unwrap_or_default().iter().map(|x| x.to_string()).collect(),
+        Some(Json::Array(a)) => a.iter().map(text).collect(),
         _ => vec![need("to")?],
+    };
+    let port = match m.get("port") {
+        None | Some(Json::Null) => 587,
+        Some(p) => p.as_u64().and_then(|p| u16::try_from(p).ok()).ok_or("smtp_send: bad port")?,
     };
     let mail = crate::mail::Mail {
         host: need("host")?,
-        port: m.get("port").and_then(|p| p.as_int().ok()).map_or(Ok(587), u16::try_from).map_err(|_| "smtp_send: bad port")?,
+        port,
         user: get("user"),
         password: need("password")?,
         from: need("from")?,
@@ -92,97 +94,136 @@ fn smtp_send(m: Map, deadline: Instant) -> Fallible<i64> {
         text: get("text"),
         html: get("html"),
     };
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err("timeout".into());
+    crate::mail::send(&mail, left(deadline)?).map(Json::from).map_err(|e| format!("smtp_send: {e}"))
+}
+
+/// The host functions documented in the README ("Plugins"), called with their arguments as JSON values.
+fn host(name: &str, a: &[Json], deadline: Instant) -> Result<Json, String> {
+    let s = |i: usize| a.get(i).and_then(Json::as_str).ok_or_else(|| format!("{name}: argument {} must be a string", i + 1));
+    let obj = |i: usize| match a.get(i) {
+        None | Some(Json::Null) => Ok(Map::new()),
+        Some(Json::Object(m)) => Ok(m.clone()),
+        _ => Err(format!("{name}: argument {} must be an object", i + 1)),
+    };
+    match name {
+        "env" => Ok(std::env::var(s(0)?).map_or(Json::Null, Json::from)),
+        "random_hex" => crate::jwt::random_hex(a.first().and_then(Json::as_u64).unwrap_or(0).min(1024) as usize).map(Json::from),
+        "jwt_sign" => crate::jwt::sign(obj(0)?, &Json::Object(obj(1)?), s(2)?).map(Json::from).map_err(|e| format!("jwt_sign: {e}")),
+        "html_select" => html_select(s(0)?, s(1)?),
+        "url_join" => {
+            let (base, href) = (s(0)?, s(1)?);
+            let base = url::Url::parse(base).map_err(|e| format!("url_join: {base}: {e}"))?;
+            Ok(base.join(href).map_err(|e| format!("url_join: {href}: {e}"))?.to_string().into())
+        }
+        "smtp_send" => smtp_send(&obj(0)?, deadline),
+        "http_get" => http("GET", s(0)?, None, &obj(1)?, deadline),
+        "http_post" => http("POST", s(0)?, Some(s(1)?), &obj(2)?, deadline),
+        _ => Err(format!("{name}: no such function")),
     }
-    let n = crate::mail::send(&mail, left.min(Duration::from_secs(120))).map_err(|e| format!("smtp_send: {e}"))?;
-    Ok(n as i64)
 }
 
-/// The engine every script runs in: print and debug go to the run log, and the host functions documented in the
-/// README ("Script plugins") are registered.
-fn engine(deadline: Instant, out: Output, cap: usize) -> Engine {
-    let mut e = Engine::new();
-    e.set_max_string_size(8 << 20).set_max_array_size(1 << 20).set_max_map_size(1 << 20);
-    let o = out.clone();
-    e.on_print(move |s| append(&o, &format!("{s}\n"), cap));
-    e.on_debug(move |s, _, _| append(&out, &format!("{s}\n"), cap));
-    e.on_progress(move |_| (Instant::now() >= deadline).then(|| Dynamic::from("timeout")));
-    e.register_fn("env", |k: &str| std::env::var(k).map_or(Dynamic::UNIT, Dynamic::from));
-    e.register_fn("parse_json", |s: &str| -> Fallible<Dynamic> { serde_json::from_str(s).map_err(|e| format!("parse_json: {e}").into()) });
-    // Rhai's own map.to_json() escapes strings Rust-style ("\u{a0}"), which is not JSON: these exact-type versions
-    // take precedence over it.
-    let to_json = |v: &Dynamic| -> Fallible<String> { serde_json::to_string(v).map_err(|e| format!("to_json: {e}").into()) };
-    e.register_fn("to_json", move |v: Dynamic| to_json(&v));
-    e.register_fn("to_json", move |m: Map| to_json(&Dynamic::from(m)));
-    e.register_fn("to_json", move |a: Array| to_json(&Dynamic::from(a)));
-    e.register_fn("unix_time", || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
-    e.register_fn("random_hex", |n: i64| -> Fallible<String> { crate::jwt::random_hex(n.clamp(0, 1024) as usize).map_err(Into::into) });
-    e.register_fn("jwt_sign", |header: Map, claims: Map, key: &str| -> Fallible<String> {
-        let header = serde_json::to_value(Dynamic::from_map(header)).map_err(|e| e.to_string())?;
-        let claims = serde_json::to_value(Dynamic::from_map(claims)).map_err(|e| e.to_string())?;
-        crate::jwt::sign(header.as_object().cloned().unwrap_or_default(), &claims, key).map_err(|e| format!("jwt_sign: {e}").into())
-    });
-    e.register_fn("html_select", |html: &str, selector: &str| html_select(html, selector));
-    e.register_fn("url_join", |base: &str, href: &str| -> Fallible<String> {
-        let base = url::Url::parse(base).map_err(|e| format!("url_join: {base}: {e}"))?;
-        Ok(base.join(href).map_err(|e| format!("url_join: {href}: {e}"))?.to_string())
-    });
-    e.register_fn("local_time", |format: &str| crate::local_time_fmt(format));
-    e.register_fn("smtp_send", move |m: Map| smtp_send(m, deadline));
-    e.register_fn("http_get", move |url: &str| http("GET", url, None, &Map::new(), deadline));
-    e.register_fn("http_get", move |url: &str, h: Map| http("GET", url, None, &h, deadline));
-    e.register_fn("http_post", move |url: &str, body: &str| http("POST", url, Some(body), &Map::new(), deadline));
-    e.register_fn("http_post", move |url: &str, body: &str, h: Map| http("POST", url, Some(body), &h, deadline));
-    e
-}
-
-/// Compiles a script and checks that it defines at least one function.
-pub fn compile(src: &str) -> Result<AST, String> {
-    let ast = Engine::new().compile(src).map_err(|e| e.to_string())?;
-    if ast.iter_functions().next().is_none() {
-        return Err("the script defines no functions".into());
+// Every host function goes through __host(name, json_args), which returns its result as JSON.
+const PRELUDE: &str = r#"(() => {
+    const host = globalThis.__host, out = globalThis.__print;
+    delete globalThis.__host; delete globalThis.__print;
+    const show = (x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x));
+    globalThis.print = (...a) => out(a.map(show).join(" "));
+    globalThis.console = { log: print, info: print, warn: print, error: print, debug: print };
+    for (const n of ["env", "random_hex", "jwt_sign", "html_select", "url_join", "smtp_send", "http_get", "http_post"]) {
+        globalThis[n] = (...a) => JSON.parse(host(n, JSON.stringify(a)));
     }
-    Ok(ast)
+})();"#;
+
+type Live = (Instant, Output, usize);
+
+/// What a script threw, for the run log: the message and where it came from.
+fn describe(e: CaughtError) -> String {
+    match e {
+        CaughtError::Exception(x) => {
+            let msg = x.message().unwrap_or_default();
+            match x.stack().filter(|s| !s.trim().is_empty()) {
+                Some(stack) => format!("{msg}\n{}", stack.trim_end()),
+                None => msg,
+            }
+        }
+        // QuickJS throws null when it cannot allocate the error itself
+        CaughtError::Value(v) if v.is_null() => format!("out of memory (a script may use {} MB), or the script threw null", MEMORY_LIMIT >> 20),
+        CaughtError::Value(v) => v.as_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| format!("the script threw {v:?}")),
+        CaughtError::Error(e) => e.to_string(),
+    }
 }
 
-/// The functions a task can call: not private, taking no parameter or one (the arguments).
-fn entry_points(ast: &AST) -> Vec<String> {
-    let mut v: Vec<String> = ast
-        .iter_functions()
-        // closures compile to functions named anon$<hash>
-        .filter(|f| f.access != FnAccess::Private && f.params.len() <= 1 && !f.name.starts_with("anon$"))
-        .map(|f| f.name.to_string())
+/// Loads the script at path as a module. Host functions only work when live: listing a script's functions runs its
+/// top level too, and that must not send mail.
+fn load<'js>(ctx: &Ctx<'js>, path: &str, src: &str, live: Option<Live>) -> Result<Object<'js>, String> {
+    let made = match live {
+        Some((deadline, out, cap)) => Function::new(ctx.clone(), move |s: String| append(&out, &format!("{s}\n"), cap)).and_then(|p| {
+            let call = Function::new(ctx.clone(), move |ctx: Ctx<'_>, name: String, a: String| -> rquickjs::Result<String> {
+                let a: Vec<Json> = serde_json::from_str(&a).unwrap_or_default();
+                host(&name, &a, deadline).map(|v| v.to_string()).map_err(|e| Exception::throw_message(&ctx, &e))
+            })?;
+            Ok((p, call))
+        }),
+        None => Function::new(ctx.clone(), |_: String| ()).and_then(|p| {
+            let call = Function::new(ctx.clone(), |ctx: Ctx<'_>, name: String, _: String| -> rquickjs::Result<String> {
+                Err(Exception::throw_message(&ctx, &format!("{name}() cannot run at the top level of a script, only inside a function")))
+            })?;
+            Ok((p, call))
+        }),
+    };
+    let (print, call) = made.map_err(|e| e.to_string())?;
+    let g = ctx.globals();
+    g.set("__print", print).and_then(|_| g.set("__host", call)).map_err(|e| e.to_string())?;
+    ctx.eval::<(), _>(PRELUDE).catch(ctx).map_err(describe)?;
+    let (m, done) = Module::declare(ctx.clone(), path, src).and_then(|m| m.eval()).catch(ctx).map_err(describe)?;
+    done.finish::<()>().catch(ctx).map_err(describe)?;
+    m.namespace().catch(ctx).map_err(describe)
+}
+
+/// The functions a task can call: exported, taking no parameter or one (the arguments).
+fn entry_points(ns: &Object) -> Vec<String> {
+    let mut v: Vec<String> = ns
+        .keys::<String>()
+        .flatten()
+        .filter(|k| ns.get::<_, Function>(k.as_str()).is_ok_and(|f| f.get::<_, u32>("length").is_ok_and(|n| n <= 1)))
         .collect();
     v.sort();
-    v.dedup();
     v
 }
 
-/// The functions a task can call in the script at path, empty when it does not compile.
+/// A runtime for one script: capped memory and stack, interrupted at the deadline.
+fn runtime(deadline: Instant) -> Result<(Runtime, Context), String> {
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
+    rt.set_memory_limit(MEMORY_LIMIT);
+    rt.set_max_stack_size(1 << 20);
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
+    Ok((rt, ctx))
+}
+
+/// Loads a script without its host functions and returns the functions a task can call: an error when it does not
+/// load or exports none.
+pub fn compile(src: &str) -> Result<Vec<String>, String> {
+    let (_rt, ctx) = runtime(Instant::now() + Duration::from_secs(2))?;
+    let fns = ctx.with(|ctx| load(&ctx, "plugin.js", src, None).map(|ns| entry_points(&ns)))?;
+    if fns.is_empty() {
+        return Err("the script exports no function (write export function main(args) { ... })".into());
+    }
+    Ok(fns)
+}
+
+/// The functions a task can call in the script at path, empty when it does not load.
 pub fn functions(path: &str) -> Vec<String> {
-    std::fs::read_to_string(path).ok().and_then(|s| compile(&s).ok()).map(|a| entry_points(&a)).unwrap_or_default()
+    std::fs::read_to_string(path).ok().and_then(|s| compile(&s).ok()).unwrap_or_default()
 }
 
 /// Why "@name:func" cannot run from the script at path, or None.
 pub fn check(path: &str, func: &str) -> Option<String> {
-    let src = std::fs::read_to_string(path).map_err(|e| e.to_string());
-    match src.and_then(|s| compile(&s)) {
-        Err(e) => Some(format!("the plugin script does not compile: {e}")),
-        Ok(ast) if !entry_points(&ast).iter().any(|f| f == func) => {
-            Some(format!("the plugin script has no public function {func}(args)"))
-        }
+    match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| compile(&s)) {
+        Err(e) => Some(format!("the plugin script does not load: {e}")),
+        Ok(fns) if !fns.iter().any(|f| f == func) => Some(format!("the plugin script exports no function {func}(args)")),
         Ok(_) => None,
     }
-}
-
-/// The innermost error: a throw or a timeout inside a function comes wrapped once per call level.
-fn root(mut e: &EvalAltResult) -> &EvalAltResult {
-    while let EvalAltResult::ErrorInFunctionCall(_, _, inner, _) = e {
-        e = inner;
-    }
-    e
 }
 
 /// Runs func(args) from the script at path. Returns the exit code and whether the timeout stopped it. The return
@@ -195,31 +236,29 @@ pub fn run(path: &str, func: &str, args: Vec<String>, deadline: Instant, out: &O
     if let Some(why) = check(path, func) {
         return fail(why, 127);
     }
-    let e = engine(deadline, out.clone(), cap);
-    let Ok(ast) = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|s| compile(&s)) else {
-        return fail("the plugin script changed while starting".into(), 127);
+    let Ok(src) = std::fs::read_to_string(path) else { return fail("the plugin script changed while starting".into(), 127) };
+    let (_rt, ctx) = match runtime(deadline) {
+        Ok(r) => r,
+        Err(e) => return fail(e, 1),
     };
-    let takes_args = ast.iter_functions().any(|f| f.name == func && f.params.len() == 1);
-    let mut scope = Scope::new();
-    let r = if takes_args {
-        let args: Array = args.into_iter().map(Dynamic::from).collect();
-        e.call_fn::<Dynamic>(&mut scope, &ast, func, (args,))
-    } else {
-        e.call_fn::<Dynamic>(&mut scope, &ast, func, ())
-    };
+    let r = ctx.with(|ctx| -> Result<i32, String> {
+        let ns = load(&ctx, path, &src, Some((deadline, out.clone(), cap)))?;
+        let f: Function = ns.get(func).map_err(|e| e.to_string())?;
+        let mut v: Value = f.call((args,)).catch(&ctx).map_err(describe)?;
+        if let Some(p) = v.as_promise() {
+            v = p.finish::<Value>().catch(&ctx).map_err(describe)?; // an async function
+        }
+        Ok(match (v.as_bool(), v.as_int(), v.as_float()) {
+            (Some(b), _, _) => i32::from(!b),
+            (_, Some(i), _) => i,
+            (_, _, Some(f)) if f.fract() == 0.0 => f as i32,
+            _ => 0,
+        })
+    });
     match r {
-        Ok(v) if v.is_unit() => (0, false),
-        Ok(v) => match (v.as_bool(), v.as_int()) {
-            (Ok(b), _) => (i32::from(!b), false),
-            (_, Ok(i)) => (i32::try_from(i).unwrap_or(1), false),
-            _ => (0, false),
-        },
-        Err(err) => match root(&err) {
-            EvalAltResult::ErrorTerminated(..) => (TIMEOUT_CODE, true),
-            _ if Instant::now() >= deadline => (TIMEOUT_CODE, true), // an HTTP call ran into the deadline
-            EvalAltResult::ErrorRuntime(v, pos) => fail(format!("{v} ({pos})"), 1),
-            other => fail(other.to_string(), 1),
-        },
+        Ok(code) => (code, false),
+        Err(_) if Instant::now() >= deadline => (TIMEOUT_CODE, true), // interrupted, or an HTTP call ran into it
+        Err(e) => fail(e, 1),
     }
 }
 
@@ -228,15 +267,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entry_points_skip_private_closures_and_multi_param() {
-        let ast = compile("fn main(args) { let f = |x| x; f.call(1) } fn other() {} private fn helper() {} fn two(a, b) {}").unwrap();
-        assert_eq!(entry_points(&ast), ["main", "other"]);
+    fn exported_functions_with_at_most_one_parameter_are_entry_points() {
+        let src = "export function main(args) {} export const other = () => 1; function helper() {} export function two(a, b) {} export const n = 3;";
+        assert_eq!(compile(src).unwrap(), ["main", "other"]);
+        assert!(compile("function main() {}").unwrap_err().contains("exports no function"));
+        assert!(compile("export function main( {").is_err());
+        assert!(compile("print(env('X')); export function main() {}").unwrap_err().contains("top level"));
     }
 
     fn go(src: &str, func: &str, args: &[&str], secs: u64) -> (i32, bool, String) {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // tests run in parallel
-        let path = std::env::temp_dir().join(format!("tinycron-test-{}-{n}.rhai", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tinycron-test-{}-{n}.js", std::process::id()));
         std::fs::write(&path, src).unwrap();
         let out: Output = Default::default();
         let deadline = Instant::now() + Duration::from_secs(secs);
@@ -249,34 +291,45 @@ mod tests {
     #[test]
     fn exit_codes_output_and_errors() {
         let src = r#"
-            fn main(args) { print(`hi ${args.len()}`); }
-            fn seven() { 7 }
-            fn no() { false }
-            fn boom() { inner() }
-            fn inner() { throw "boom"; }
-            fn spin() { loop {} }
-            fn json() { let m = parse_json(`{"a":[1,2]}`); print(to_json(m.a)); print(to_json(#{ t: "a\u00a0b" })); print(#{ t: "a\u00a0b" }.to_json()); }
+            export function main(args) { print(`hi ${args.length}`, { a: [1] }); console.log("x", null); }
+            export function seven() { return 7; }
+            export function no() { return false; }
+            export function boom() { inner(); }
+            function inner() { throw new Error("boom"); }
+            export function spin() { for (;;) {} }
+            export function hog() { const a = []; for (;;) a.push("x".repeat(1000) + a.length); }
+            export async function later() { return 3; }
+            export function unset() { return env("TINYCRON_SURELY_NOT_SET") === null; }
         "#;
-        assert_eq!(go(src, "main", &["a", "b"], 5), (0, false, "hi 2\n".into()));
+        assert_eq!(go(src, "main", &["a", "b"], 5), (0, false, "hi 2 {\"a\":[1]}\nx null\n".into()));
         let (code, timed_out, _) = go(src, "spin", &[], 1);
         assert!(code == TIMEOUT_CODE && timed_out);
         assert_eq!(go(src, "seven", &[], 5).0, 7);
         assert_eq!(go(src, "no", &[], 5).0, 1);
+        assert_eq!(go(src, "later", &[], 5).0, 3);
+        assert_eq!(go(src, "unset", &[], 5).0, 0);
         let (code, _, text) = go(src, "boom", &[], 5);
         assert!(code == 1 && text.contains("boom"), "{text}");
-        assert_eq!(go(src, "spin", &[], 1).0, TIMEOUT_CODE);
-        assert_eq!(go(src, "json", &[], 5).2, "[1,2]\n{\"t\":\"a\u{a0}b\"}\n{\"t\":\"a\u{a0}b\"}\n");
+        let (code, _, text) = go(src, "hog", &[], 20);
+        assert!(code == 1 && text.contains("memory"), "{text}");
         assert_eq!(go(src, "missing", &[], 5).0, 127);
-        assert!(compile("not a script").is_err() && compile("let x = 1;").is_err());
+    }
+
+    #[test]
+    fn no_file_or_process_access() {
+        let src = r#"export function main() { print(typeof require, typeof process, typeof std, typeof os, typeof fetch); }"#;
+        assert_eq!(go(src, "main", &[], 5).2, "undefined undefined undefined undefined undefined\n");
+        let (code, _, text) = go("import * as os from 'os'; export function main() {}", "main", &[], 5);
+        assert!(code == 127 && text.contains("does not load"), "{text}");
     }
 
     #[test]
     fn html_select_and_url_join() {
         let src = r#"
-            fn main() {
-                for e in html_select(`<main><h2>A &amp; <em>b</em></h2><figure><a href="/x">l</a><figcaption> one<br>two &nbsp;
-                    three </figcaption></figure></main>`, "h2, figcaption, a") {
-                    print(e.tag + "|" + e.text + "|" + e.lines + "|" + (e.attrs.href ?? ""));
+            export function main() {
+                for (const e of html_select(`<main><h2>A &amp; <em>b</em></h2><figure><a href="/x">l</a><figcaption> one<br>two &nbsp;
+                    three </figcaption></figure></main>`, "h2, figcaption, a")) {
+                    print(e.tag + "|" + e.text + "|" + JSON.stringify(e.lines) + "|" + (e.attrs.href ?? ""));
                 }
                 print(url_join("https://s.example/a/b/?x=1", "../c"));
                 print(url_join("https://s.example/a/", "https://o.org/p?a=1&b=2"));
@@ -286,21 +339,21 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert_eq!(
             text,
-            "h2|A & b|[\"A &\", \"b\"]|\na|l|[\"l\"]|/x\nfigcaption|one two three|[\"one\", \"two\", \"three\"]|\n\
+            "h2|A & b|[\"A &\",\"b\"]|\na|l|[\"l\"]|/x\nfigcaption|one two three|[\"one\",\"two\",\"three\"]|\n\
              https://s.example/a/c\nhttps://o.org/p?a=1&b=2\n"
         );
-        let (code, _, text) = go(r#"fn main() { html_select("<p>", "p[") }"#, "main", &[], 5);
+        let (code, _, text) = go(r#"export function main() { html_select("<p>", "p[") }"#, "main", &[], 5);
         assert!(code == 1 && text.contains("bad selector"), "{text}");
     }
 
     #[test]
     fn local_plugin_self_tests() {
-        // Scripts kept out of the repository (local-plugins/, ignored by git) can carry a self_test function.
+        // Scripts kept out of the repository (local-plugins/, ignored by git) can export a self_test function.
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/local-plugins");
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = e.path();
-            let Some(src) = path.extension().is_some_and(|x| x == "rhai").then(|| std::fs::read_to_string(&path).ok()).flatten() else { continue };
-            if src.contains("fn self_test(") {
+            let Some(src) = path.extension().is_some_and(|x| x == "js").then(|| std::fs::read_to_string(&path).ok()).flatten() else { continue };
+            if src.contains("function self_test(") {
                 let (code, _, text) = go(&src, "self_test", &[], 10);
                 assert_eq!(code, 0, "{}: {text}", path.display());
             }
