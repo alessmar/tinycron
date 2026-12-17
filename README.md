@@ -128,7 +128,7 @@ without a restart. There is nothing to register. Saving a task loads the script 
 function.
 
 A script can only do what the functions below allow: it has no file, process or socket access of its own (no
-`require`, `fetch`, `fs` or `process`, and `import` of other modules is refused). Its HTTP calls and email still go
+`require`, `fs` or `process`, and `import` of other modules is refused). Its HTTP calls and email still go
 out with the server's network access and see its secrets through `env`, so only install scripts you trust.
 
 Shipped plugin:
@@ -141,10 +141,10 @@ Shipped plugin:
         print("hello, " + (args[0] ?? "world"));
     }
 
-    export function ip() {                // @hello:ip
-        const r = http_get("https://ifconfig.co/ip");
-        if (r.status !== 200) throw new Error(`ifconfig.co answered HTTP ${r.status}`);
-        print(r.body.trim());
+    export async function ip() {          // @hello:ip
+        const r = await fetch("https://ifconfig.co/ip");
+        if (!r.ok) throw new Error(`ifconfig.co answered HTTP ${r.status}`);
+        print((await r.text()).trim());
     }
 
     function helper() {}                  // not exported: tasks cannot call it
@@ -166,16 +166,14 @@ the run's own thread and in a runtime of its own: there is nothing to compile, a
 - The top level of the file runs whenever the script is loaded (to list its functions too), so keep work, and every
   function below, inside functions: called at the top level they throw.
 - `JSON.parse` and `JSON.stringify` handle JSON, and `Date` gives the time (`new Date()` is in the server's zone,
-  `TZ`). There is no `Intl`, `URL`, `crypto` or `fetch`: use the functions below, and format numbers and dates
-  yourself.
+  `TZ`). There is no `Intl`, `URL` or `crypto`: use the functions below, and format numbers and dates yourself.
 
 Functions tinycron adds:
 
 | Function | Returns |
 |---|---|
 | `env(name)` | the environment variable (Docker secrets included, see "Secrets"), or `null` if unset |
-| `http_get(url)`, `http_get(url, headers)` | `{ status, body }`; any status is returned, the script decides what is an error |
-| `http_post(url, body)`, `http_post(url, body, headers)` | the same, for a POST with a string body; headers is an object such as `{ "Content-Type": "application/json" }` |
+| `await fetch(url, { method, headers, body })` | a Response with `ok`, `status`, `statusText`, `url` (after redirects), `headers.get(name)`, `headers.has(name)`, `await text()` and `await json()`. A subset of the standard `fetch`: `headers` is a plain object, `body` a string (`JSON.stringify` an object first), and there is no streaming, `AbortController`, `FormData` or `Request`/`Response` class. Any status is a response, the script decides what is an error |
 | `jwt_sign(header, claims, key)` | a signed JWT: ES256 with an ECDSA P-256 key, EdDSA with an Ed25519 key (PEM, or base64 of the 32 or 64 key bytes); `alg` is set from the key |
 | `html_select(html, css)` | every element matching a CSS selector, in document order, as `{ tag, text, lines, html, attrs }`: `text` has its white space collapsed, `lines` is its text split at line breaks, `html` is the inner HTML (select inside it again) and `attrs` its attributes |
 | `url_join(base, href)` | `href` resolved against `base`, as a browser does for a link |

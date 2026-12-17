@@ -29,22 +29,53 @@ fn text(v: &Json) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_string)
 }
 
-fn http(method: &str, url: &str, body: Option<&str>, headers: &Map<String, Json>, deadline: Instant) -> Result<Json, String> {
+/// The request half of fetch(url, { method, headers, body }): see the prelude for the Response built from this.
+fn fetch(url: &str, init: &Map<String, Json>, deadline: Instant) -> Result<Json, String> {
+    let method = init.get("method").and_then(Json::as_str).unwrap_or("GET");
+    let err = |e: &dyn std::fmt::Display| format!("fetch {method} {url}: {e}");
+    let body = match init.get("body") {
+        None | Some(Json::Null) => "",
+        Some(Json::String(b)) => b,
+        _ => return Err(err(&"body must be a string (JSON.stringify an object first)")),
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false) // the script decides what a 404 means
+        .http_status_as_error(false) // like fetch, any status is a response: the script decides what a 404 means
         .timeout_global(Some(left(deadline)?))
         .user_agent("tinycron")
         .build()
         .into();
     let mut rq = ureq::http::Request::builder().method(method).uri(url);
-    for (k, v) in headers {
-        rq = rq.header(k.as_str(), text(v));
+    match init.get("headers") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(h)) => {
+            for (k, v) in h {
+                rq = rq.header(k.as_str(), text(v));
+            }
+        }
+        _ => return Err(err(&"headers must be a plain object")),
     }
-    let rq = rq.body(body.unwrap_or("").to_string()).map_err(|e| format!("{method} {url}: {e}"))?;
-    let mut resp = agent.run(rq).map_err(|e| format!("{method} {url}: {e}"))?;
-    let status = resp.status().as_u16();
-    let body = resp.body_mut().read_to_string().map_err(|e| format!("{method} {url}: {e}"))?;
-    Ok(json!({ "status": status, "body": body }))
+    let rq = rq.body(body.to_string()).map_err(|e| err(&e))?;
+    let mut resp = agent.run(rq).map_err(|e| err(&e))?;
+    let final_url = ureq::ResponseExt::get_uri(&resp).to_string();
+    let mut headers = Map::new();
+    for (k, v) in resp.headers() {
+        let v = String::from_utf8_lossy(v.as_bytes()).into_owned();
+        match headers.get_mut(k.as_str()) {
+            Some(Json::String(old)) => *old = format!("{old}, {v}"), // repeated headers are joined, as in fetch
+            _ => {
+                headers.insert(k.as_str().to_string(), v.into());
+            }
+        }
+    }
+    let status = resp.status();
+    let bytes = resp.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| err(&e))?;
+    Ok(json!({
+        "status": status.as_u16(),
+        "statusText": status.canonical_reason().unwrap_or(""),
+        "url": final_url,
+        "headers": headers,
+        "body": String::from_utf8_lossy(&bytes),
+    }))
 }
 
 /// html_select(html, css): every matching element in document order, as { tag, text, lines, html, attrs }. text is
@@ -116,8 +147,7 @@ fn host(name: &str, a: &[Json], deadline: Instant) -> Result<Json, String> {
             Ok(base.join(href).map_err(|e| format!("url_join: {href}: {e}"))?.to_string().into())
         }
         "smtp_send" => smtp_send(&obj(0)?, deadline),
-        "http_get" => http("GET", s(0)?, None, &obj(1)?, deadline),
-        "http_post" => http("POST", s(0)?, Some(s(1)?), &obj(2)?, deadline),
+        "fetch" => fetch(s(0)?, &obj(1)?, deadline),
         _ => Err(format!("{name}: no such function")),
     }
 }
@@ -129,9 +159,29 @@ const PRELUDE: &str = r#"(() => {
     const show = (x) => (typeof x === "object" && x !== null ? JSON.stringify(x) : String(x));
     globalThis.print = (...a) => out(a.map(show).join(" "));
     globalThis.console = { log: print, info: print, warn: print, error: print, debug: print };
-    for (const n of ["env", "random_hex", "jwt_sign", "html_select", "url_join", "smtp_send", "http_get", "http_post"]) {
-        globalThis[n] = (...a) => JSON.parse(host(n, JSON.stringify(a)));
+    const call = (n, ...a) => JSON.parse(host(n, JSON.stringify(a)));
+    for (const n of ["env", "random_hex", "jwt_sign", "html_select", "url_join", "smtp_send"]) {
+        globalThis[n] = (...a) => call(n, ...a);
     }
+    // A subset of the standard fetch: the request itself runs synchronously on the run's thread.
+    globalThis.fetch = async (url, init = {}) => {
+        const r = call("fetch", String(url), { method: String(init.method ?? "GET").toUpperCase(),
+                                               headers: init.headers ?? null, body: init.body ?? null });
+        const h = r.headers, used = { body: false };
+        const read = () => {
+            if (used.body) throw new TypeError("body already read");
+            used.body = true;
+            return r.body;
+        };
+        return {
+            ok: r.status >= 200 && r.status < 300, status: r.status, statusText: r.statusText, url: r.url,
+            headers: { get: (n) => h[String(n).toLowerCase()] ?? null, has: (n) => String(n).toLowerCase() in h,
+                       forEach: (f) => Object.entries(h).forEach(([k, v]) => f(v, k)) },
+            get bodyUsed() { return used.body; },
+            text: async () => read(),
+            json: async () => JSON.parse(read()),
+        };
+    };
 })();"#;
 
 type Live = (Instant, Output, usize);
@@ -318,9 +368,71 @@ mod tests {
     #[test]
     fn no_file_or_process_access() {
         let src = r#"export function main() { print(typeof require, typeof process, typeof std, typeof os, typeof fetch); }"#;
-        assert_eq!(go(src, "main", &[], 5).2, "undefined undefined undefined undefined undefined\n");
+        assert_eq!(go(src, "main", &[], 5).2, "undefined undefined undefined undefined function\n");
         let (code, _, text) = go("import * as os from 'os'; export function main() {}", "main", &[], 5);
         assert!(code == 127 && text.contains("does not load"), "{text}");
+    }
+
+    /// Serves n requests: /echo answers 201 with the method, the X-Echo header and the body as JSON, anything else 404.
+    fn serve(n: usize) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().take(n) {
+                let mut c = c.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let k = c.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..k]);
+                    let t = String::from_utf8_lossy(&req).to_string();
+                    if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                        let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ").map(|v| v.parse().unwrap())).unwrap_or(0);
+                        if body.len() >= len || k == 0 {
+                            break (head.to_string(), body.to_string());
+                        }
+                    }
+                };
+                let echo = head.lines().find_map(|l| l.strip_prefix("x-echo: ").or(l.strip_prefix("X-Echo: "))).unwrap_or("");
+                let method = head.split(' ').next().unwrap_or("");
+                let (status, out) = if head.contains(" /echo ") {
+                    ("201 Created", json!({ "method": method, "echo": echo, "body": body }).to_string())
+                } else {
+                    ("404 Not Found", "{}".into())
+                };
+                write!(c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn fetch_subset() {
+        let port = serve(2);
+        let src = r#"
+            export async function main() {
+                const base = "http://127.0.0.1:PORT";
+                const r = await fetch(base + "/echo", { method: "post", headers: { "X-Echo": "hi" }, body: JSON.stringify({ a: 1 }) });
+                print(r.ok, r.status, r.statusText, r.headers.get("X-A"), r.headers.get("content-type"), r.headers.get("nope"), r.url);
+                const j = await r.json();
+                print(j.method, j.echo, j.body, r.bodyUsed);
+                try { await r.text(); } catch (e) { print(e.message); }
+                const n = await fetch(base + "/missing");
+                print(n.ok, n.status, n.statusText);
+                try { await fetch(base, { body: {} }); } catch (e) { print(e.message.includes("body must be a string")); }
+            }
+        "#
+        .replace("PORT", &port.to_string());
+        let (code, _, text) = go(&src, "main", &[], 10);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "true 201 Created 1, 2 application/json null http://127.0.0.1:{port}/echo\nPOST hi {{\"a\":1}} true\n\
+                 body already read\nfalse 404 Not Found\ntrue\n"
+            )
+        );
     }
 
     #[test]
