@@ -4,7 +4,7 @@
 # Runtime image: Google's distroless static base (CA bundle, time zone data, /etc/passwd with nobody, nsswitch.conf)
 # plus glibc and the few shared libraries tinycron links to, copied from the same Debian release it is built on (the
 # Rust image and distroless Debian 12 are bookworm too). There is no shell: tasks only run JavaScript plugins.
-FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
+FROM rust:1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 COPY . /src
 # SQLite, TLS (rustls) and QuickJS are compiled in. Script plugins (plugins/*.js) need no build.
 RUN cd /src && cargo test --release --locked && cargo build --release --locked
