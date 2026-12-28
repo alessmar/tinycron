@@ -9,7 +9,7 @@ COPY . /src
 # SQLite, TLS (rustls) and QuickJS are compiled in. Script plugins (plugins/*.js) need no build.
 RUN cd /src && cargo test --release --locked && cargo build --release --locked
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS rootfs
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS rootfs
 COPY --from=build /src/target/release/tinycron /out/usr/local/bin/tinycron
 COPY --from=build /src/plugins/*.js /out/usr/local/lib/tinycron/plugins/
 RUN set -e; L=/out/lib/x86_64-linux-gnu; mkdir -p $L /out/lib64 /out/tmp /out/data /out/plugins; \
